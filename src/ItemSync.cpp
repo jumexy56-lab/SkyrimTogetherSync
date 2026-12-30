@@ -203,10 +203,19 @@ namespace TS::ItemSync
 			// Where someone else says it rests is the new normal; don't report it back.
 			g_baseline[a_ref->GetFormID()] = a_t.pos;
 			g_lastSeen[a_ref->GetFormID()] = a_t.pos;
-			constexpr float kToDegrees = 57.2957795f;
-			// The script versions also move the physics body of an object that's already loaded.
-			Papyrus::CallRefMethod(a_ref, "SetPosition", a_t.pos.x, a_t.pos.y, a_t.pos.z);
-			Papyrus::CallRefMethod(a_ref, "SetAngle", a_t.angle.x * kToDegrees, a_t.angle.y * kToDegrees, a_t.angle.z * kToDegrees);
+			// Move the reference natively and warp its 3D and physics body to the new transform.
+			const float before = a_ref->GetPosition().GetDistance(a_t.pos);
+			a_ref->SetPosition(a_t.pos.x, a_t.pos.y, a_t.pos.z);
+			a_ref->SetAngle(a_t.angle);
+			if (a_ref->Is3DLoaded()) {
+				a_ref->Update3DPosition(true);
+			}
+			static int logged = 0;
+			if (before > 5.0f && logged < 300) {
+				++logged;
+				SKSE::log::info("[ITEMDIAG] apply {:08X}: distance {:.1f} -> {:.1f}, 3D {}", a_ref->GetFormID(), before,
+					a_ref->GetPosition().GetDistance(a_t.pos), a_ref->Is3DLoaded());
+			}
 		}
 
 		// ---- applying remote changes (game thread) ----
@@ -538,6 +547,7 @@ namespace TS::ItemSync
 				auto  ref = a_handle.get();
 				auto* base = RE::TESForm::LookupByID<RE::TESBoundObject>(a_base);
 				if (!ref || !base) {
+					SKSE::log::info("[ITEMDIAG] drop ignored: ref {}, base {:08X}", static_cast<bool>(ref), a_base);
 					return;
 				}
 				auto itemKey = ItemCodec::Encode(base, &ref->extraList);
@@ -659,6 +669,7 @@ namespace TS::ItemSync
 				} else if (pos.GetDistance(baseline->second) > kMovedDistance) {
 					auto last = g_lastSeen.find(id);
 					if (last != g_lastSeen.end() && pos.GetDistance(last->second) < kStillDistance) {
+						SKSE::log::info("[ITEMDIAG] {:08X} rests {:.1f} from its baseline", id, pos.GetDistance(baseline->second));
 						settled.emplace_back(a_ref, pos);
 						baseline->second = pos;
 					}
