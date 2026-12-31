@@ -2,6 +2,7 @@
 #include <RE/B/BGSBaseAlias.h>
 #include "Beta.h"
 #include "BetaRules.h"
+#include "JournalRules.h"
 
 #include "FormKey.h"
 #include "Net.h"
@@ -118,7 +119,7 @@ namespace TS::QuestSync
 			if (Visited(a_quest, a_stage)) {
 				return false;
 			}
-			if (a_stage < current && !Listed(a_quest) && !Settings::Get().allowLowerStages) {
+			if (a_stage < current && !Settings::Get().allowLowerStages) {
 				return false;
 			}
 
@@ -298,6 +299,8 @@ namespace TS::QuestSync
 			}
 		}
 
+#include "JournalSync.inl"
+
 		void OnMessage(Net::Incoming&& a_in)
 		{
 			// Runs on the STRPM thread: hop to the game thread before touching forms.
@@ -306,6 +309,10 @@ namespace TS::QuestSync
 					return;
 				}
 				const std::string_view payload = in.payload;
+                if (payload == "JHELLO" || payload.starts_with("JOURNAL|")) {
+                    Journal::Receive(payload, in);
+                    return;
+                }
 				if (payload == "HELLO") {
 					// Someone just loaded in: tell them where we are.
 					BroadcastSnapshot();
@@ -391,7 +398,10 @@ namespace TS::QuestSync
 		waiting.clear();
 		lastSnapshot = nextPoll = nextReport = {};
 		retrySnapshot = false;
+        Journal::Reset();
 	}
+
+	void JournalTick() { Journal::Tick(); }
 
 	void Tick()
 	{
@@ -409,7 +419,7 @@ namespace TS::QuestSync
 				return true;
 			}
 			if (!processed.insert(d.quest).second || Busy(q)) return false;
-			if (d.stage < q->GetCurrentStageID() && !Listed(q) && !Settings::Get().allowLowerStages) return true;
+			if (d.stage < q->GetCurrentStageID() && !Settings::Get().allowLowerStages) return true;
 			if (!ApplyStage(q,d.stage)) return false;
 			Notify(std::format("Quest progressed: {}",FormName(q)));
 			return true;
@@ -451,6 +461,7 @@ namespace TS::QuestSync
 		auto* holder = RE::ScriptEventSourceHolder::GetSingleton();
 		holder->AddEventSink<RE::TESQuestStageEvent>(EventSink::Get());
 		holder->AddEventSink<RE::TESQuestStartStopEvent>(EventSink::Get());
+		Journal::Install();
 		SKSE::log::info("Quest sync installed");
 	}
 
