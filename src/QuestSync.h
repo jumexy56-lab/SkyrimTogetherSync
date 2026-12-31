@@ -6,6 +6,7 @@ namespace TS::QuestSync
 	void Install();
 	void Reset();
 	void Tick();
+	void JournalTick();
 
 	// Sends every journal quest we have progressed so a newly joined player catches up.
 	// Game thread only.
