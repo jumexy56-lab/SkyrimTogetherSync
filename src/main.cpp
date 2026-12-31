@@ -38,6 +38,7 @@ namespace TS
 			Net::DiscoverOwnName();
 		}
 		Beta::Tick();
+		QuestSync::JournalTick();
 		WordSync::Tick();
 		HouseSync::Tick();
 		ItemSync::Tick();
