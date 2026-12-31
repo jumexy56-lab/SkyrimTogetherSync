@@ -69,6 +69,9 @@ namespace TS
 		// When false, a remote stage lower than our current stage is ignored, so a late
 		// or out-of-order message can't roll a quest backwards.
 		bool allowLowerStages{ false };
+        bool shareJournalTracking{ true };
+        bool repairJournalObjectives{ false };
+        std::uint32_t journalKey{ 68 };  // F10
 		// Quests of type "None" are hidden system/radiant controller quests. They start
 		// and stop constantly and must never be forced on other players.
 		bool includeMiscQuests{ true };
