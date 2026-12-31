@@ -193,6 +193,11 @@ namespace TS
 			Read(p, L"PartyChest", L"iHotkey", fresh.partyChestKey);
 
 			Read(p, L"Quests", L"bAllowLowerStages", fresh.allowLowerStages);
+            Read(p, L"Quests", L"bShareJournalTracking", fresh.shareJournalTracking);
+            Read(p, L"Quests", L"bRepairJournalObjectives", fresh.repairJournalObjectives);
+            int journalKey = static_cast<int>(fresh.journalKey);
+            Read(p, L"Quests", L"iJournalKey", journalKey);
+            fresh.journalKey = static_cast<std::uint32_t>(std::clamp(journalKey, 0, 255));
 			Read(p, L"Quests", L"bIncludeMiscQuests", fresh.includeMiscQuests);
 			Read(p, L"Quests", L"sBlocklist", fresh.questBlocklist);
 
@@ -216,6 +221,7 @@ namespace TS
 			syncWords, syncHouses, houseOwner, syncMapMarkers, syncLocks, syncAlchemy, newsFeed, newsLevels, newsSpells, newsLocations, newsCleared);
 		SKSE::log::info("Settings: nameTags={} distance={} maxMeters={} fontSize={} partyHud={} pings={} pingKey={}",
 			nameTags, nameTagDistance, nameTagMaxMeters, nameTagFontSize, partyHud, pings, pingKey);
+		SKSE::log::info("[JOURNAL] Settings: tracking={} repair={} hotkey={}", shareJournalTracking, repairJournalObjectives, journalKey);
 		SKSE::log::info("Settings: chest={} hotkey={} items={} movedObjects={}", partyChest, partyChestKey,
 			syncItems, syncMovedObjects);
 	}
