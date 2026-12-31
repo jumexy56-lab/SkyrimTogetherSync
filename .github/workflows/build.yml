@@ -2,7 +2,7 @@ name: Build
 
 on:
   push:
-    branches: [quest-marker-fix]
+    branches: [wait-clock-fix]
   workflow_dispatch:
 
 permissions:
@@ -23,6 +23,14 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
+
+      - name: Test clock safety rules (MSVC)
+        shell: pwsh
+        run: |
+          cl /std:c++20 /EHsc /W4 /WX tests/wait_clock.cpp /Fe:wait-clock-test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\wait-clock-test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Restore vcpkg binary cache
         uses: actions/cache@v4
@@ -53,8 +61,8 @@ jobs:
         run: cmake --build build --config Release
 
 
-      # Keep the installed ESP, scripts, user settings and relay; update the menu definitions.
-      - name: Package quest marker test files
+      # Only replace the TogetherSync binary; keep the installed MCM, ESP, scripts and relay.
+      - name: Package shared waiting fix
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path patch/Data/SKSE/Plugins | Out-Null
@@ -62,15 +70,12 @@ jobs:
           if (Test-Path dist/Data/SKSE/Plugins/TogetherSync.pdb) {
             Copy-Item dist/Data/SKSE/Plugins/TogetherSync.pdb patch/Data/SKSE/Plugins/
           }
-          New-Item -ItemType Directory -Force -Path patch/Data/MCM/Config/TogetherSync | Out-Null
-          Copy-Item dist/Data/MCM/Config/TogetherSync/config.json patch/Data/MCM/Config/TogetherSync/
-          Copy-Item dist/Data/MCM/Config/TogetherSync/settings.ini patch/Data/MCM/Config/TogetherSync/
           Get-ChildItem patch -Recurse -File
-          Compress-Archive -Path patch/Data -DestinationPath TogetherSync-quest-marker-fix.zip -Force
+          Compress-Archive -Path patch/Data -DestinationPath TogetherSync-wait-clock-fix.zip -Force
 
       - uses: actions/upload-artifact@v4
         with:
-          name: TogetherSync-quest-marker-fix
-          path: TogetherSync-quest-marker-fix.zip
+          name: TogetherSync-wait-clock-fix
+          path: TogetherSync-wait-clock-fix.zip
           if-no-files-found: error
           retention-days: 7

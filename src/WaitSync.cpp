@@ -1,10 +1,11 @@
 #include "WaitSync.h"
 
-#include <bit>
+#include "WaitClockRules.h"
 
 #include "Net.h"
 #include "Notify.h"
 #include "Settings.h"
+#include "State.h"
 
 namespace TS::WaitSync
 {
@@ -16,6 +17,7 @@ namespace TS::WaitSync
 		//   WAITGO   id hours             everyone agreed: wait now
 		//   WAITCANCEL id reason          someone said no, or not everyone answered
 		//   OFFSET   rev hours            the party's clock offset (newest rev wins)
+		//   CLOCKCHECK nonce              relay loopback (prove a live server session)
 		constexpr char kChannel[] = "togethersync.wait.v1";
 		constexpr std::uint32_t kRecordVersion = 1;
 
@@ -26,6 +28,7 @@ namespace TS::WaitSync
 		constexpr auto kVoteTimeout = std::chrono::seconds(30);
 		constexpr auto kOffsetHeartbeat = std::chrono::seconds(60);
 		constexpr auto kWaitKeyWindow = std::chrono::milliseconds(2000);
+		constexpr auto kProbeInterval = std::chrono::seconds(2);
 
 		using Clock = std::chrono::steady_clock;
 
@@ -34,11 +37,13 @@ namespace TS::WaitSync
 		std::uint64_t g_rev{ 0 };         // when it was last changed; newest wins
 		std::uint32_t g_revSeq{ 0 };
 
-		// What Skyrim Together last wrote, and what we last wrote over it.
-		float         g_rawHour{ -1.0f };
-		float         g_rawDay{ 1.0f }, g_rawMonth{ 0.0f }, g_rawYear{ 201.0f };
-		std::uint32_t g_lastWrittenHour{ 0xFFFFFFFF };
-		bool          g_hookInstalled{ false };
+		// The STRPM bridge can retain a nonzero connection ID while offline.
+		// Require a recent round-trip through the server relay, not that ID alone.
+		WaitClock::Overlay g_clock;
+		bool               g_hookInstalled{ false };
+		WaitClock::ServerProof g_proof;
+		Clock::time_point  g_nextProbe{};
+		bool               g_wasLive{ false };
 
 		// ---- a wait in progress ----
 		struct Animation
@@ -84,14 +89,41 @@ namespace TS::WaitSync
 			return (static_cast<std::uint64_t>(std::time(nullptr)) << 16) | (g_revSeq++ & 0xFFFF);
 		}
 
-		std::uint32_t Bits(float a_value)
+		bool CanProbe()
 		{
-			return std::bit_cast<std::uint32_t>(a_value);
+			return State::inGame && Settings::Get().sharedWaiting && g_hookInstalled && Net::IsConnected();
 		}
 
 		bool Enabled()
 		{
-			return Settings::Get().sharedWaiting && g_hookInstalled && Net::IsConnected();
+			return g_proof.Live(CanProbe(), Clock::now());
+		}
+
+		void ResetProof()
+		{
+			g_proof.Reset();
+			g_nextProbe = {};
+			g_wasLive = false;
+			g_clock.Reset();
+		}
+
+		void ProbeConnection(Clock::time_point now)
+		{
+			if (!CanProbe()) {
+				g_proof.Reset();
+				g_nextProbe = {};
+				return;
+			}
+			if (now < g_nextProbe) {
+				return;
+			}
+			g_nextProbe = now + kProbeInterval;
+			const auto nonce = NewId();
+			g_proof.Begin(nonce, now);
+			// The authenticated relay already supports loopback, as used
+			// by Net::DiscoverOwnName. A unique nonce excludes old replies.
+			Net::Broadcast(kChannel, std::format("CLOCKCHECK\t{}", nonce),
+				STRPM::kReliable | STRPM::kAllowLoopback);
 		}
 
 		std::vector<std::string_view> Split(std::string_view a_text)
@@ -178,6 +210,9 @@ namespace TS::WaitSync
 
 		void SendOffset()
 		{
+			if (!Enabled()) {
+				return;
+			}
 			if (g_rev != 0) {
 				Net::Broadcast(kChannel, std::format("OFFSET\t{}\t{:.6f}", g_rev, g_offset));
 			}
@@ -186,7 +221,8 @@ namespace TS::WaitSync
 
 		void Start(std::uint64_t a_id, int a_hours)
 		{
-			if (!g_started.insert(a_id).second || a_hours <= 0) {
+			if (!Enabled() || a_hours <= 0 || a_hours > 48 || !WaitClock::ValidOffset(g_offset + a_hours) ||
+			    !g_started.insert(a_id).second) {
 				return;
 			}
 			if (g_anim.active) {
@@ -207,8 +243,15 @@ namespace TS::WaitSync
 			Notify(std::format("Waiting {}...", HoursText(a_hours)));
 		}
 
-		void Finish()
+		void Finish(std::uint64_t a_rev)
 		{
+			if (!g_anim.active || !g_anim.finishQueued || g_rev != a_rev) {
+				return;
+			}
+			if (!Enabled()) {
+				g_anim.finishQueued = false;
+				return;
+			}
 			g_offset = g_anim.to;
 			const auto hours = g_anim.hours;
 			g_anim = {};
@@ -235,6 +278,10 @@ namespace TS::WaitSync
 
 		void Request(int a_hours)
 		{
+			if (!Enabled()) {
+				Notify("Shared waiting: waiting for server connection");
+				return;
+			}
 			if (g_request || g_deciding || g_anim.active) {
 				Notify("The party is already deciding on a wait");
 				return;
@@ -290,8 +337,8 @@ namespace TS::WaitSync
 			const auto vote = [a_id](bool a_yes, const std::string& a_reason) {
 				Net::Broadcast(kChannel, std::format("WAITVOTE\t{}\t{}\t{}\t{}", a_id, Clean(Net::OwnName()), a_yes ? 1 : 0, Clean(a_reason)));
 			};
-			if (!Settings::Get().sharedWaiting) {
-				vote(false, "they have shared waiting turned off");
+			if (!Enabled()) {
+				vote(false, "their shared waiting is off or not connected");
 				return;
 			}
 			if (g_request || g_deciding || g_anim.active) {
@@ -320,7 +367,7 @@ namespace TS::WaitSync
 
 		void OnVote(std::uint64_t a_id, std::string a_voter, bool a_yes, std::string a_reason)
 		{
-			if (!g_request || g_request->id != a_id || !g_request->voters.contains(a_voter)) {
+			if (!Enabled() || !g_request || g_request->id != a_id || !g_request->voters.contains(a_voter)) {
 				return;
 			}
 			if (!a_yes) {
@@ -347,7 +394,7 @@ namespace TS::WaitSync
 
 		void OnOffset(std::uint64_t a_rev, double a_offset)
 		{
-			if (a_rev <= g_rev || g_anim.active) {
+			if (!CanProbe() || !WaitClock::ValidOffset(a_offset) || a_rev <= g_rev || g_anim.active) {
 				return;
 			}
 			const auto diff = a_offset - g_offset;
@@ -366,7 +413,14 @@ namespace TS::WaitSync
 					return;
 				}
 				std::uint64_t id{};
-				if (f[0] == "WAITASK" && f.size() >= 4) {
+				if (f[0] == "CLOCKCHECK" && f.size() == 2) {
+					const auto now = Clock::now();
+					// Only the server round-trip of our currently outstanding random
+					// nonce can refresh the lease; other clients never respond.
+					if (CanProbe() && in.sender != 0 && !in.senderName.empty() && Parse(f[1], id)) {
+						g_proof.Confirm(id, now);
+					}
+				} else if (f[0] == "WAITASK" && f.size() >= 4) {
 					int hours{};
 					if (Parse(f[1], id) && Parse(f[2], hours) && hours > 0 && hours <= 48) {
 						OnAsk(id, hours, in.senderName.empty() ? std::string(f[3]) : in.senderName);
@@ -401,73 +455,77 @@ namespace TS::WaitSync
 
 		// ---- every frame, right after Skyrim Together sets the clock ----
 
-		void AddDays(float& a_day, float& a_month, float& a_year, long long a_days)
+		std::optional<WaitClock::Calendar> ReadClock()
 		{
-			static constexpr std::array<int, 12> kDaysIn{ 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
-			auto day = static_cast<long long>(a_day);
-			auto month = std::clamp(static_cast<long long>(a_month), 0LL, 11LL);
-			auto year = static_cast<long long>(a_year);
-			day += a_days;
-			while (day > kDaysIn.at(static_cast<std::size_t>(month))) {
-				day -= kDaysIn.at(static_cast<std::size_t>(month));
-				if (++month > 11) {
-					month = 0;
-					++year;
-				}
+			const auto* calendar = RE::Calendar::GetSingleton();
+			if (!calendar || !calendar->gameHour || !calendar->gameDay ||
+			    !calendar->gameMonth || !calendar->gameYear || !calendar->gameDaysPassed) {
+				return std::nullopt;
 			}
-			a_day = static_cast<float>(day);
-			a_month = static_cast<float>(month);
-			a_year = static_cast<float>(year);
+			return WaitClock::Calendar{ calendar->gameYear->value, calendar->gameMonth->value,
+				calendar->gameDay->value, calendar->gameHour->value };
 		}
 
-		void ApplyClock()
+		void ApplyClock(std::optional<double> beforeNativeUpdate)
 		{
+			const auto now = Clock::now();
+			ProbeConnection(now);
 			if (!Enabled()) {
-				g_rawHour = -1.0f;
+				g_clock.Reset();
+				if (g_wasLive) {
+					SKSE::log::info("Shared waiting: server proof lost; clock writes suspended");
+					g_wasLive = false;
+					g_request.reset();
+					g_deciding = 0;
+					// If we lose the relay mid-wait, preserve the approved
+					// party offset but never continue animation or heal offline.
+					if (g_anim.active) {
+						g_offset = g_anim.to;
+						g_anim = {};
+					}
+				}
 				return;
+			}
+			if (!g_wasLive) {
+				g_wasLive = true;
+				SKSE::log::info("Shared waiting: live server confirmed; safe clock overlay enabled");
+				SKSE::GetTaskInterface()->AddTask([]() { SendOffset(); });
 			}
 			auto* calendar = RE::Calendar::GetSingleton();
-			if (!calendar || !calendar->gameHour || !calendar->gameDay || !calendar->gameMonth || !calendar->gameYear || !calendar->gameDaysPassed) {
+			const auto observed = ReadClock();
+			if (!calendar || !observed) {
 				return;
 			}
-			const auto now = Clock::now();
 
-			// A wait in progress: move the offset along, and the day counter with it.
+			// Compute the desired wait offset, but advance day count and finish
+			// only if the calendar was valid and the correction succeeded.
 			double offset = g_offset;
+			double t = 0.0;
 			if (g_anim.active) {
-				const double t = std::clamp(std::chrono::duration<double>(now - g_anim.start).count() / g_anim.seconds, 0.0, 1.0);
+				t = std::clamp(std::chrono::duration<double>(now - g_anim.start).count() / g_anim.seconds, 0.0, 1.0);
 				const double eased = t * t * (3.0 - 2.0 * t);
-				const double current = g_anim.from + (g_anim.to - g_anim.from) * eased;
-				calendar->gameDaysPassed->value += static_cast<float>((current - g_anim.applied) / 24.0);
-				g_anim.applied = current;
-				offset = current;
-				if (t >= 1.0 && !g_anim.finishQueued) {
-					g_anim.finishQueued = true;
-					SKSE::GetTaskInterface()->AddTask([]() { Finish(); });
-				}
+				offset = g_anim.from + (g_anim.to - g_anim.from) * eased;
 			}
 
-			// Did Skyrim Together set the clock since we last wrote it? Then that's the base.
-			const float hour = calendar->gameHour->value;
-			if (g_rawHour < 0.0f || Bits(hour) != g_lastWrittenHour) {
-				g_rawHour = hour;
-				g_rawDay = calendar->gameDay->value;
-				g_rawMonth = calendar->gameMonth->value;
-				g_rawYear = calendar->gameYear->value;
-			}
-			if (offset != 0.0) {
-				const double total = static_cast<double>(g_rawHour) + offset;
-				const auto   carry = static_cast<long long>(std::floor(total / 24.0));
-				const auto   newHour = static_cast<float>(total - carry * 24.0);
-				float        day = g_rawDay, month = g_rawMonth, year = g_rawYear;
-				AddDays(day, month, year, carry);
-				calendar->gameHour->value = newHour;
-				calendar->gameDay->value = day;
-				calendar->gameMonth->value = month;
-				calendar->gameYear->value = year;
-				g_lastWrittenHour = Bits(newHour);
-			} else {
-				g_lastWrittenHour = Bits(hour);
+			const auto corrected = g_clock.Update(*observed, offset, true, beforeNativeUpdate);
+			if (corrected) {
+				// Avoid writes when the native clock already shows the right time.
+				if (corrected->hour != observed->hour || corrected->day != observed->day ||
+				    corrected->month != observed->month || corrected->year != observed->year) {
+					calendar->gameHour->value = corrected->hour;
+					calendar->gameDay->value = corrected->day;
+					calendar->gameMonth->value = corrected->month;
+					calendar->gameYear->value = corrected->year;
+				}
+				if (g_anim.active) {
+					calendar->gameDaysPassed->value += static_cast<float>((offset - g_anim.applied) / 24.0);
+					g_anim.applied = offset;
+					if (t >= 1.0 && !g_anim.finishQueued) {
+						g_anim.finishQueued = true;
+						const auto rev = g_rev;
+						SKSE::GetTaskInterface()->AddTask([rev]() { Finish(rev); });
+					}
+				}
 			}
 
 			// Timeouts and the offset heartbeat.
@@ -500,8 +558,9 @@ namespace TS::WaitSync
 
 		int VMUpdateThunk(void* a_vm, float a_delta)
 		{
+			const auto before = Enabled() ? ReadClock() : std::nullopt;
 			const auto result = g_next(a_vm, a_delta);
-			ApplyClock();
+			ApplyClock(before ? WaitClock::Encode(*before) : std::nullopt);
 			return result;
 		}
 
@@ -590,8 +649,9 @@ namespace TS::WaitSync
 		g_request.reset();
 		g_deciding = 0;
 		g_anim = {};
-		g_rawHour = -1.0f;
-		g_lastWrittenHour = 0xFFFFFFFF;
+		ResetProof();
+		g_waitKeyPressed = {};
+		g_timeoutQueued = false;
 	}
 
 	void Save(SKSE::SerializationInterface* a_intfc)
@@ -608,7 +668,7 @@ namespace TS::WaitSync
 	{
 		double        offset{};
 		std::uint64_t rev{};
-		if (a_version != kRecordVersion || !a_intfc->ReadRecordData(offset) || !a_intfc->ReadRecordData(rev) || !std::isfinite(offset)) {
+		if (a_version != kRecordVersion || !a_intfc->ReadRecordData(offset) || !a_intfc->ReadRecordData(rev) || !WaitClock::ValidOffset(offset)) {
 			SKSE::log::warn("Shared waiting: couldn't read the saved clock offset");
 			return;
 		}
@@ -622,5 +682,6 @@ namespace TS::WaitSync
 		g_offset = 0.0;
 		g_rev = 0;
 		g_anim = {};
+		ResetProof();
 	}
 }
