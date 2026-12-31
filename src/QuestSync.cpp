@@ -1,5 +1,7 @@
 #include "QuestSync.h"
 #include <RE/B/BGSBaseAlias.h>
+#include <RE/B/BGSInstancedQuestObjective.h>
+#include <tuple>
 #include "Beta.h"
 #include "BetaRules.h"
 #include "JournalRules.h"
@@ -402,6 +404,7 @@ namespace TS::QuestSync
 	}
 
 	void JournalTick() { Journal::Tick(); }
+	const std::vector<RE::ObjectRefHandle>& QuestMarkerRefs() { return Journal::Markers::labels; }
 
 	void Tick()
 	{

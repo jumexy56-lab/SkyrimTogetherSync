@@ -245,6 +245,33 @@
           }
         },
         {
+          "id": "bTrackMiscObjectives:Quests",
+          "text": "Track all miscellaneous objectives",
+          "help": "Select displayed local miscellaneous goals, without starting quests or changing stages. F10 rechecks them.",
+          "type": "toggle",
+          "valueOptions": {
+            "sourceType": "ModSettingBool"
+          }
+        },
+        {
+          "id": "bRestoreQuestMarkers:Quests",
+          "text": "Restore missing quest markers (test)",
+          "help": "Experimental local repair for tracked displayed objectives with valid unconditional targets. Refreshes the native quest-target registry, not quest stages. F10 reports and retries.",
+          "type": "toggle",
+          "valueOptions": {
+            "sourceType": "ModSettingBool"
+          }
+        },
+        {
+          "id": "bQuestTargetLabels:Quests",
+          "text": "Quest target labels",
+          "help": "Show a local label over nearby loaded NPCs and objects that are valid targets of tracked journal objectives (up to 100m). Also works indoors; may appear beside the game's usual arrow.",
+          "type": "toggle",
+          "valueOptions": {
+            "sourceType": "ModSettingBool"
+          }
+        },
+        {
           "id": "bAllowLowerStages:Quests",
           "text": "Allow quests to go backwards",
           "help": "Off (recommended): a stage lower than yours is ignored.",

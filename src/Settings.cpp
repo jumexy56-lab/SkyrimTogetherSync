@@ -195,6 +195,9 @@ namespace TS
 			Read(p, L"Quests", L"bAllowLowerStages", fresh.allowLowerStages);
             Read(p, L"Quests", L"bShareJournalTracking", fresh.shareJournalTracking);
             Read(p, L"Quests", L"bRepairJournalObjectives", fresh.repairJournalObjectives);
+            Read(p, L"Quests", L"bRestoreQuestMarkers", fresh.restoreQuestMarkers);
+            Read(p, L"Quests", L"bTrackMiscObjectives", fresh.trackMiscObjectives);
+            Read(p, L"Quests", L"bQuestTargetLabels", fresh.questTargetLabels);
             int journalKey = static_cast<int>(fresh.journalKey);
             Read(p, L"Quests", L"iJournalKey", journalKey);
             fresh.journalKey = static_cast<std::uint32_t>(std::clamp(journalKey, 0, 255));
@@ -222,6 +225,7 @@ namespace TS
 		SKSE::log::info("Settings: nameTags={} distance={} maxMeters={} fontSize={} partyHud={} pings={} pingKey={}",
 			nameTags, nameTagDistance, nameTagMaxMeters, nameTagFontSize, partyHud, pings, pingKey);
 		SKSE::log::info("[JOURNAL] Settings: tracking={} repair={} hotkey={}", shareJournalTracking, repairJournalObjectives, journalKey);
+        SKSE::log::info("[MARKERS] Settings: repair={} trackMisc={} targetLabels={}", restoreQuestMarkers, trackMiscObjectives, questTargetLabels);
 		SKSE::log::info("Settings: chest={} hotkey={} items={} movedObjects={}", partyChest, partyChestKey,
 			syncItems, syncMovedObjects);
 	}

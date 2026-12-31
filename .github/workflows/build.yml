@@ -2,7 +2,7 @@ name: Build
 
 on:
   push:
-    branches: [quest-journal-fix]
+    branches: [quest-marker-fix]
   workflow_dispatch:
 
 permissions:
@@ -54,7 +54,7 @@ jobs:
 
 
       # Keep the installed ESP, scripts, user settings and relay; update the menu definitions.
-      - name: Package quest journal test files
+      - name: Package quest marker test files
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path patch/Data/SKSE/Plugins | Out-Null
@@ -66,11 +66,11 @@ jobs:
           Copy-Item dist/Data/MCM/Config/TogetherSync/config.json patch/Data/MCM/Config/TogetherSync/
           Copy-Item dist/Data/MCM/Config/TogetherSync/settings.ini patch/Data/MCM/Config/TogetherSync/
           Get-ChildItem patch -Recurse -File
-          Compress-Archive -Path patch/Data -DestinationPath TogetherSync-quest-journal-fix.zip -Force
+          Compress-Archive -Path patch/Data -DestinationPath TogetherSync-quest-marker-fix.zip -Force
 
       - uses: actions/upload-artifact@v4
         with:
-          name: TogetherSync-quest-journal-fix
-          path: TogetherSync-quest-journal-fix.zip
+          name: TogetherSync-quest-marker-fix
+          path: TogetherSync-quest-marker-fix.zip
           if-no-files-found: error
           retention-days: 7

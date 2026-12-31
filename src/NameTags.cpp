@@ -1,4 +1,5 @@
 #include "NameTags.h"
+#include "QuestSync.h"
 
 #include "FormKey.h"
 #include "Net.h"
@@ -456,7 +457,38 @@ namespace TS::NameTags
 					}
 				}
 
-				// Pings.
+                // Optional local quest-target labels. The actual live target
+                // position is used, not a ping or another player's saved point.
+                // Keep a fixed pool of text fields and never mark unloaded cells.
+                if (settings.questTargetLabels && !ourPlace.empty()) {
+                    auto* ui = RE::UI::GetSingleton();
+                    int slot = 0;
+                    if (ui && !ui->GameIsPaused() && !ui->IsMenuOpen("Console") &&
+                        !ui->IsMenuOpen("Dialogue Menu") && !ui->IsMenuOpen("Loading Menu")) {
+                        for (const auto& handle : QuestSync::QuestMarkerRefs()) {
+                            if (slot >= 12) break;
+                            auto ref = handle.get();
+                            if (!ref || ref->IsDeleted() || ref->IsDisabled() ||
+                                !ref->Is3DLoaded() || PlaceKey(ref.get()) != ourPlace) continue;
+                            auto point = ref->GetPosition();
+                            const auto meters = ourPos.GetDistance(point) * kUnitsToMeters;
+                            if (meters > 100.0f) continue;
+                            auto* actor = ref->As<RE::Actor>();
+                            point.z += actor ? actor->GetHeight() + 35.0f : 30.0f;
+                            const auto screen = Project(camera, rect, point);
+                            if (!screen) continue;
+                            const auto key = std::format("quest:{}", slot++);
+                            if (auto* field = GetField(a_movie, key, kFieldWidth, 60.0, false, "center", settings.nameTagFontSize)) {
+                                const auto name = Html(FormName(actor ? static_cast<RE::TESForm*>(actor) : ref->GetBaseObject()));
+                                const auto label = std::format("<font color='#FFFFFF'>Quest: {}  {:.0f}m</font>", name, meters);
+                                Show(*field, label, screen->first - kFieldWidth / 2.0, screen->second - settings.nameTagFontSize * 1.5);
+                                shown.insert(key);
+                            }
+                        }
+                    }
+                }
+
+                // Pings.
 				if (settings.pings) {
 					int n = 0;
 					for (const auto& ping : pings) {

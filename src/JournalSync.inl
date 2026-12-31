@@ -47,6 +47,8 @@ namespace Journal
         return Lower(out);
     }
 
+#include "MarkerRepair.inl"
+
     void Reset()
     {
         connection = 0;
@@ -57,6 +59,7 @@ namespace Journal
         sent.clear();
         compared.clear();
         trackingRequested.clear();
+        Markers::Reset();
     }
 
     // Send and log only actual displayed objectives. Hidden controller quests
@@ -164,7 +167,8 @@ namespace Journal
             nextRequest = now + 5s;
         }
         const bool report = reportPending && now >= reportAfter;
-        if (report) reportPending = false;
+        if (report && Markers::SafeMenu()) reportPending = false;
+        Markers::Tick(report && Markers::SafeMenu());
         if (report || (id && Net::IsConnected() && Settings::Get().syncQuests)) {
             auto rows = Collect(report);
             if (id && Net::IsConnected() && Settings::Get().syncQuests && now >= nextRequest) {
@@ -197,6 +201,7 @@ namespace Journal
                     ui->IsMenuOpen("Dialogue Menu") || ui->IsMenuOpen("Loading Menu") || ui->IsMenuOpen("Main Menu")) continue;
                 SKSE::GetTaskInterface()->AddTask([] {
                     if (!State::inGame) return;
+                    Markers::Reset();
                     reportPending = true;
                     reportAfter = Clock::now();
                     nextScan = {};

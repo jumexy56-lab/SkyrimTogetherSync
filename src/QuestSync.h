@@ -7,6 +7,8 @@ namespace TS::QuestSync
 	void Reset();
 	void Tick();
 	void JournalTick();
+	// Read from the HUD/game thread only.
+	const std::vector<RE::ObjectRefHandle>& QuestMarkerRefs();
 
 	// Sends every journal quest we have progressed so a newly joined player catches up.
 	// Game thread only.
