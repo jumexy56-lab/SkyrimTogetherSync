@@ -66,6 +66,19 @@ namespace TS::PartyJournalRules
             return {Action::conflict};
         return {Action::advance,missing.front(),static_cast<unsigned>(missing.size())};
     }
+    // A running quest without a journal row is not a new quest: it can
+    // receive its confirmed first stage when both instances and all aliases
+    // are already equal. Never start, reset or force an alias in this path.
+    inline bool CanSeedRunningJournal(const Local& local, const Peer& peer,
+        bool eligible, bool peerDisplayed, bool replay)
+    {
+        return replay && eligible && peerDisplayed && local.running && local.idle &&
+            !local.terminal && local.sameInstance && local.sameAliases &&
+            local.stage==0 && local.history.empty() && peer.running &&
+            !peer.terminal && !peer.failed && peer.stage!=0 &&
+            peer.history.size()==1 && peer.history.front()==peer.stage;
+    }
+
     // A completed objective cannot be reopened by a stale peer. Completing
     // presentation, unlike advancing a stage, never executes stage fragments.
     inline bool CanCompleteGoal(unsigned here, unsigned peer, bool identityKnown, bool present)

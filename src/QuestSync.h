@@ -10,6 +10,15 @@ namespace TS::QuestSync
 	// Read from the HUD/game thread only.
 	const std::vector<RE::ObjectRefHandle>& QuestMarkerRefs();
 
+    // Value-only navigation snapshot; no game object pointers survive between menus.
+    struct GuidePoint {
+        RE::FormID ref{}, world{}, cell{};
+        RE::NiPoint3 position{};
+        std::string text;
+        bool party{}, door{};
+    };
+    std::shared_ptr<const std::vector<GuidePoint>> GuideSnapshot();
+
 	// Sends every journal quest we have progressed so a newly joined player catches up.
 	// Game thread only.
 	void BroadcastSnapshot();

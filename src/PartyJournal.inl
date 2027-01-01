@@ -151,6 +151,18 @@ namespace PartyJournal
     std::map<STRPM::ConnectionID,PartySnapshotRules::Assembly> assemblies;
     std::map<STRPM::ConnectionID,Clock::time_point> assemblySeen;
     std::vector<RE::ObjectRefHandle> combinedLabels;
+    std::mutex guideLock;
+    std::shared_ptr<const std::vector<GuidePoint>> guides;
+    void PublishGuides(std::vector<GuidePoint> points)
+    {
+        std::scoped_lock lock(guideLock);
+        guides=std::make_shared<const std::vector<GuidePoint>>(std::move(points));
+    }
+    std::shared_ptr<const std::vector<GuidePoint>> ReadGuides()
+    {
+        std::scoped_lock lock(guideLock);
+        return guides;
+    }
     bool reportRequested=true;
     std::set<std::tuple<RE::FormID,unsigned,unsigned,unsigned>> attempted;
     using AttemptKey=std::tuple<RE::FormID,unsigned,unsigned,unsigned>;
@@ -161,7 +173,7 @@ namespace PartyJournal
 
     void Reset()
     {
-        remote.clear(); localRows.clear(); decisions.clear(); attempted.clear();
+        remote.clear(); localRows.clear(); decisions.clear(); attempted.clear(); PublishGuides({});
         assemblies.clear(); assemblySeen.clear(); combinedLabels.clear(); retryStages.clear(); reportRequested=true;
         nextSend=nextApply=nextSummary=nextDump={}; hadConnected=false;
     }
@@ -508,6 +520,8 @@ namespace PartyJournal
         }
     }
 
+#include "PartyGuides.inl"
+
     bool SafeStart(RE::TESQuest* q,const Row& peer)
     {
         using Type=RE::QUEST_DATA::Type;
@@ -613,6 +627,7 @@ namespace PartyJournal
             }
         }
         RefreshLabels();
+        RefreshGuides(player);
         const auto& local=localRows;
         std::erase_if(assemblySeen,[&](const auto& pair){
             if (now-pair.second<=60s) return false;
@@ -667,7 +682,16 @@ namespace PartyJournal
             const bool replay=Settings::Get().replayQuestHistory;
             const bool singleRepeatable=replay && ProgressEligible(q) && running &&
                 cached!=local.end() && (cached->second.flags&kDisplayed) && (p.flags&kDisplayed);
-            auto decision=PartyJournalRules::Next(l,peer,replay,singleRepeatable);
+            // Some visible miscellaneous/rumour forms report type None;
+            // limit this exception to verified cases from both journal logs.
+            const auto portable=FormKey::From(q);
+            const bool reviewed=portable && Lower(portable->file)=="skyrim.esm" &&
+                (portable->localID==0xD055D || portable->localID==0xD789C || portable->localID==0x376EE);
+            const bool seed=PartyJournalRules::CanSeedRunningJournal(l,peer,
+                ProgressEligible(q) || reviewed, (p.flags&kDisplayed)!=0, replay);
+            auto decision=PartyJournalRules::Next(l,peer,replay,singleRepeatable || seed);
+            if (seed && decision.action==Action::advance)
+                Report(id.second,"compatible running quest missing first journal stage; applying confirmed stage");
             auto action=decision.action;
             if (action==Action::advance) {
                 const AttemptKey attempt{q->GetFormID(),p.instance,decision.stage,0};

@@ -1,6 +1,9 @@
 #include "QuestSync.h"
 #include <RE/B/BGSBaseAlias.h>
 #include <RE/B/BGSRefAlias.h>
+#include <RE/E/ExtraTeleport.h>
+#include <memory>
+#include <cmath>
 #include <array>
 #include "PartyJournalRules.h"
 #include "PartySnapshotRules.h"
@@ -485,6 +488,14 @@ namespace PartyJournal { void RequestReport(); }
         if (resetRequested.load()) return empty;
         return PartyJournal::Enabled() && Settings::Get().partyQuestTargetLabels ?
             PartyJournal::combinedLabels : Journal::Markers::labels;
+    }
+
+    std::shared_ptr<const std::vector<GuidePoint>> GuideSnapshot()
+    {
+        if (resetRequested.load() || !State::inGame || !Net::IsConnected() ||
+            !Settings::Get().mergeQuestJournal || !Settings::Get().questTargetLabels ||
+            !Settings::Get().partyQuestTargetLabels || !Settings::Get().partyQuestMapGuides) return {};
+        return PartyJournal::ReadGuides();
     }
 
 	void Tick()

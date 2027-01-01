@@ -199,6 +199,7 @@ namespace TS
             Read(p, L"Quests", L"bReplayQuestHistory", fresh.replayQuestHistory);
             Read(p, L"Quests", L"bMergeJournalReportOnly", fresh.mergeJournalReportOnly);
             Read(p, L"Quests", L"bPartyQuestTargetLabels", fresh.partyQuestTargetLabels);
+            Read(p, L"Quests", L"bPartyQuestMapGuides", fresh.partyQuestMapGuides);
             Read(p, L"Quests", L"bRepairJournalObjectives", fresh.repairJournalObjectives);
             Read(p, L"Quests", L"bRestoreQuestMarkers", fresh.restoreQuestMarkers);
             Read(p, L"Quests", L"bTrackMiscObjectives", fresh.trackMiscObjectives);
@@ -257,3 +258,4 @@ namespace TS
 		WritePrivateProfileStringW(a_section, a_key, wide.c_str(), file.wstring().c_str());
 	}
 }
+

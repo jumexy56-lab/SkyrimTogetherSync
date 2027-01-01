@@ -7,12 +7,14 @@ namespace Markers
     std::set<Attempt> attempted;
     std::vector<RE::ObjectRefHandle> labels;
     std::map<RE::FormID, Clock::time_point> miscRequested;
+    RE::FormID repathCell{};
 
     void Reset()
     {
         attempted.clear();
         labels.clear();
         miscRequested.clear();
+        repathCell=0;
     }
 
     bool SafeMenu()
@@ -79,6 +81,7 @@ namespace Markers
         }
         if (report) SKSE::log::info("[MARKERS] BEGIN player journal ({} entries), repair={} trackMisc={}", journal.size(), cfg.restoreQuestMarkers, cfg.trackMiscObjectives);
         unsigned repairs = 0, activations = 0, missing = 0;
+        bool haveRegistered=false;
         for (const auto& inst : journal) {
             auto* objective = inst.Objective;
             if (!objective || inst.InstanceState != RE::QUEST_OBJECTIVE_STATE::kDisplayed) continue;
@@ -105,6 +108,7 @@ namespace Markers
                         active, registered, valid, conditional, busy);
                 }
                 if (!registered) ++missing;
+                if (registered && valid && active) haveRegistered=true;
                 // Don't guess the meaning of condition expressions or force
                 // targets which belong to a hidden branch of a quest.
                 if (!valid || busy || conditional) continue;
@@ -138,6 +142,13 @@ namespace Markers
                         q->GetFormID(), objective->index, ref->GetFormID());
                 }
             }
+        }
+        // Engine-owned native compass route refresh, not a registry insertion.
+        const auto cell=player->GetParentCell()->GetFormID();
+        if (haveRegistered && Net::IsConnected() && cfg.questTargetLabels && cfg.partyQuestMapGuides &&
+            (report || cell!=repathCell)) {
+            player->GetPlayerFlags().forceQuestTargetRepath=true;
+            repathCell=cell;
         }
         if (report || repairs || activations) SKSE::log::info("[MARKERS] END missing={} restored={} trackingRequests={}", missing, repairs, activations);
     }

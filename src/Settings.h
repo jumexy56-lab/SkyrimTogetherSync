@@ -75,6 +75,7 @@ namespace TS
         bool replayQuestHistory{ false };
         bool mergeJournalReportOnly{ false };
         bool partyQuestTargetLabels{ false };
+        bool partyQuestMapGuides{ true }; // only when party journal and target labels are enabled
         bool repairJournalObjectives{ false };
         bool restoreQuestMarkers{ false };
         bool trackMiscObjectives{ false };
@@ -105,3 +106,4 @@ namespace TS
 		static std::filesystem::path UserFile();
 	};
 }
+

@@ -42,6 +42,16 @@ int main() {
     assert(Next(deterministic,p,true).action==Action::conflict);
     deterministic.safeStart=false;
     assert(Next(deterministic,first,true).action==Action::conflict);
+    Local seeded{true,false,false,false,false,true,true,true,0,{}};
+    assert(CanSeedRunningJournal(seeded,first,true,true,true));
+    assert(Next(seeded,first,true,CanSeedRunningJournal(seeded,first,true,true,true)).stage==10);
+    assert(!CanSeedRunningJournal(seeded,p,true,true,true));
+    assert(!CanSeedRunningJournal(seeded,first,true,false,true));
+    assert(!CanSeedRunningJournal(seeded,first,false,true,true));
+    seeded.sameInstance=false;assert(!CanSeedRunningJournal(seeded,first,true,true,true));
+    seeded.sameInstance=true;seeded.sameAliases=false;assert(!CanSeedRunningJournal(seeded,first,true,true,true));
+    seeded.sameAliases=true;seeded.idle=false;assert(!CanSeedRunningJournal(seeded,first,true,true,true));
+    seeded.idle=true;seeded.terminal=true;assert(!CanSeedRunningJournal(seeded,first,true,true,true));
     assert(CanCompleteGoal(1,3,true,true));
     assert(!CanCompleteGoal(3,1,true,true));
     assert(!CanCompleteGoal(1,3,false,true));
