@@ -21,7 +21,10 @@ namespace Markers
         return ui && !ui->GameIsPaused() && !ui->IsMenuOpen("Loading Menu") &&
             !ui->IsMenuOpen("Main Menu") && !ui->IsMenuOpen("Dialogue Menu") &&
             !ui->IsMenuOpen("Journal Menu") && !ui->IsMenuOpen("MapMenu") &&
-            !ui->IsMenuOpen("Console");
+            !ui->IsMenuOpen("Console") && !ui->IsMenuOpen("InventoryMenu") &&
+            !ui->IsMenuOpen("ContainerMenu") && !ui->IsMenuOpen("BarterMenu") &&
+            !ui->IsMenuOpen("Crafting Menu") && !ui->IsMenuOpen("Sleep/Wait Menu") &&
+            !ui->IsMenuOpen("MagicMenu") && !ui->IsMenuOpen("Fader Menu");
     }
 
     bool Registered(RE::PlayerCharacter* player, RE::TESQuest* quest, RE::TESQuestTarget* target)
