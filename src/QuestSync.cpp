@@ -3,6 +3,9 @@
 #include <RE/B/BGSRefAlias.h>
 #include <array>
 #include "PartyJournalRules.h"
+#include "PartySnapshotRules.h"
+#include <fstream>
+#include <iterator>
 #include <RE/B/BGSInstancedQuestObjective.h>
 #include <tuple>
 #include "Beta.h"
@@ -304,6 +307,7 @@ namespace TS::QuestSync
 			}
 		}
 
+namespace PartyJournal { void RequestReport(); }
 #include "JournalSync.inl"
 #include "PartyJournal.inl"
 
@@ -315,7 +319,8 @@ namespace TS::QuestSync
 					return;
 				}
 				const std::string_view payload = in.payload;
-                if (payload.starts_with("MERGE2\n")) { PartyJournal::Receive(payload,in); return; }
+                if (payload.starts_with("MERGE3|")) { PartyJournal::Receive(payload,in); return; }
+                if (payload.starts_with("MERGE2\n")) return;
                 if (payload == "JHELLO" || payload.starts_with("JOURNAL|")) {
                     Journal::Receive(payload, in);
                     return;
@@ -410,7 +415,7 @@ namespace TS::QuestSync
 	}
 
 	void JournalTick() { Journal::Tick(); PartyJournal::Tick(); }
-	const std::vector<RE::ObjectRefHandle>& QuestMarkerRefs() { return Journal::Markers::labels; }
+	const std::vector<RE::ObjectRefHandle>& QuestMarkerRefs() { return PartyJournal::Enabled() && Settings::Get().partyQuestTargetLabels ? PartyJournal::combinedLabels : Journal::Markers::labels; }
 
 	void Tick()
 	{

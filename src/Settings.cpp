@@ -139,6 +139,7 @@ namespace TS
 			}
 			const auto p = file.wstring();
 			Read(p, L"Beta", L"bLiveMotion", fresh.liveMotion);
+            Read(p, L"Beta", L"bSmoothObjectMotion", fresh.smoothObjectMotion);
 			Read(p, L"Beta", L"bDialogue", fresh.dialogue);
 			Read(p, L"Beta", L"bDiagnostics", fresh.diagnostics);
 			Read(p, L"Beta", L"bSeats", fresh.seats);
@@ -195,6 +196,9 @@ namespace TS
 			Read(p, L"Quests", L"bAllowLowerStages", fresh.allowLowerStages);
             Read(p, L"Quests", L"bShareJournalTracking", fresh.shareJournalTracking);
             Read(p, L"Quests", L"bMergeQuestJournal", fresh.mergeQuestJournal);
+            Read(p, L"Quests", L"bReplayQuestHistory", fresh.replayQuestHistory);
+            Read(p, L"Quests", L"bMergeJournalReportOnly", fresh.mergeJournalReportOnly);
+            Read(p, L"Quests", L"bPartyQuestTargetLabels", fresh.partyQuestTargetLabels);
             Read(p, L"Quests", L"bRepairJournalObjectives", fresh.repairJournalObjectives);
             Read(p, L"Quests", L"bRestoreQuestMarkers", fresh.restoreQuestMarkers);
             Read(p, L"Quests", L"bTrackMiscObjectives", fresh.trackMiscObjectives);
@@ -225,7 +229,7 @@ namespace TS
 			syncWords, syncHouses, houseOwner, syncMapMarkers, syncLocks, syncAlchemy, newsFeed, newsLevels, newsSpells, newsLocations, newsCleared);
 		SKSE::log::info("Settings: nameTags={} distance={} maxMeters={} fontSize={} partyHud={} pings={} pingKey={}",
 			nameTags, nameTagDistance, nameTagMaxMeters, nameTagFontSize, partyHud, pings, pingKey);
-		SKSE::log::info("[JOURNAL] Settings: tracking={} repair={} hotkey={} merge={}", shareJournalTracking, repairJournalObjectives, journalKey, mergeQuestJournal);
+		SKSE::log::info("[JOURNAL] Settings: tracking={} repair={} hotkey={} merge={} replay={} reportOnly={} partyTargets={} smoothMotion={}", shareJournalTracking, repairJournalObjectives, journalKey, mergeQuestJournal, replayQuestHistory, mergeJournalReportOnly, partyQuestTargetLabels, smoothObjectMotion);
         SKSE::log::info("[MARKERS] Settings: repair={} trackMisc={} targetLabels={}", restoreQuestMarkers, trackMiscObjectives, questTargetLabels);
 		SKSE::log::info("Settings: chest={} hotkey={} items={} movedObjects={}", partyChest, partyChestKey,
 			syncItems, syncMovedObjects);

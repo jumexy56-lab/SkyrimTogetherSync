@@ -206,6 +206,7 @@ namespace Journal
                     reportAfter = Clock::now();
                     nextScan = {};
                     fullSnapshot = requestPeer = true;
+                    PartyJournal::RequestReport();
                     Notify("Quest journal report requested");
                 });
             }

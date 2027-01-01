@@ -2,7 +2,7 @@ name: Build
 
 on:
   push:
-    branches: [party-journal-merge]
+    branches: [coop-sync-v2]
   workflow_dispatch:
 
 permissions:
@@ -40,6 +40,14 @@ jobs:
           .\party-journal-test.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Test replay, atomic snapshots and motion (MSVC)
+        shell: pwsh
+        run: |
+          cl /std:c++20 /EHsc /W4 /WX tests/party_advance.cpp /Fe:party-advance-test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\party-advance-test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Restore vcpkg binary cache
         uses: actions/cache@v4
         with:
@@ -70,7 +78,7 @@ jobs:
 
 
       # Only replace the TogetherSync binary; keep the installed MCM, ESP, scripts and relay.
-      - name: Package party journal test
+      - name: Package coop sync v2
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path patch/Data/SKSE/Plugins | Out-Null
@@ -79,11 +87,11 @@ jobs:
             Copy-Item dist/Data/SKSE/Plugins/TogetherSync.pdb patch/Data/SKSE/Plugins/
           }
           Get-ChildItem patch -Recurse -File
-          Compress-Archive -Path patch/Data -DestinationPath TogetherSync-party-journal-merge.zip -Force
+          Compress-Archive -Path patch/Data -DestinationPath TogetherSync-coop-sync-v2.zip -Force
 
       - uses: actions/upload-artifact@v4
         with:
-          name: TogetherSync-party-journal-merge
-          path: TogetherSync-party-journal-merge.zip
+          name: TogetherSync-coop-sync-v2
+          path: TogetherSync-coop-sync-v2.zip
           if-no-files-found: error
           retention-days: 7

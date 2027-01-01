@@ -40,7 +40,9 @@ namespace PartyJournal
                 const auto stage=static_cast<std::uint16_t>(bytes[0] | (static_cast<unsigned>(bytes[1])<<8));
                 if (!out.defined.empty() && stage<=out.defined.back()) return std::nullopt;
                 out.defined.push_back(stage);
-                if (stage!=0 && ((bytes[2]&1) || stage==q->GetCurrentStageID())) out.reached.push_back(stage);
+                // Use the same native IsStageDone predicate as ApplyStage rather
+                // than assuming a stage-definition flag equals executed history.
+                if (stage!=0 && Visited(q,stage)) out.reached.push_back(stage);
             } else if (node.next) return std::nullopt;
             address=node.next;
         }
@@ -58,7 +60,7 @@ namespace PartyJournal
     {
         return (static_cast<unsigned>(q->data.flags.get()) & static_cast<unsigned>(flag))!=0;
     }
-    bool OneShot(RE::TESQuest* q)
+    bool ProgressEligible(RE::TESQuest* q)
     {
         if (!q || q->GetType()==RE::QUEST_DATA::Type::kNone ||
             Flag(q,RE::QuestFlag::kAllowRepeatStages)) return false;
@@ -69,7 +71,12 @@ namespace PartyJournal
         if ((file=="skyrim.esm" && (key->localID==0x2BA16 || key->localID==0x3AC44 || key->localID==0xF2593)) ||
             (file=="dawnguard.esm" && key->localID==0x071D0) ||
             (file=="hearthfires.esm" && (key->localID==0x305D || key->localID==0x305E || key->localID==0xBE09 || key->localID==0x10BEE))) return false;
-        return Froki(q) || Flag(q,RE::QuestFlag::kRunOnce);
+        return true;
+    }
+    bool OneShot(RE::TESQuest* q)
+    {
+        return ProgressEligible(q) && (Froki(q) || Flag(q,RE::QuestFlag::kRunOnce));
+
     }
 
     std::string RefKey(RE::TESObjectREFR* ref)
@@ -94,7 +101,8 @@ namespace PartyJournal
             return Lower(AliasKey(q,10))=="skyrim.esm|185f5" ? "froki-185f5" : "-";
         }
         std::map<unsigned,std::string> refs;
-        if (q->aliases.empty() || q->aliases.size()>48) return "-";
+        if (q->aliases.empty()) return "none";
+        if (q->aliases.size()>48) return "-";
         for (auto* alias:q->aliases) {
             if (!alias || alias->GetVMTypeID()!=RE::BGSRefAlias::VMTYPEID) return "-";
             std::string key;
@@ -107,6 +115,10 @@ namespace PartyJournal
             } else {
                 auto ref=q->GetAliasedRef(alias->aliasID).get();
                 key=RefKey(ref.get());
+                // Both sides may legitimately have the same empty optional
+                // slot. Unresolved mandatory and dynamic aliases remain blocked.
+                if (!ref && (static_cast<unsigned>(alias->flags.get()) &
+                    static_cast<unsigned>(RE::BGSBaseAlias::FLAGS::kOptional))) key="empty";
             }
             if (key.empty() || !refs.emplace(alias->aliasID,std::move(key)).second) return "-";
         }
@@ -136,14 +148,22 @@ namespace PartyJournal
     std::map<std::pair<STRPM::ConnectionID,std::string>,Remote> remote;
     Rows localRows;
     std::map<std::string,std::string> decisions;
+    std::map<STRPM::ConnectionID,PartySnapshotRules::Assembly> assemblies;
+    std::map<STRPM::ConnectionID,Clock::time_point> assemblySeen;
+    std::vector<RE::ObjectRefHandle> combinedLabels;
+    bool reportRequested=true;
     std::set<std::tuple<RE::FormID,unsigned,unsigned,unsigned>> attempted;
-    Clock::time_point nextSend{},nextApply{},nextSummary{};
+    using AttemptKey=std::tuple<RE::FormID,unsigned,unsigned,unsigned>;
+    std::map<AttemptKey,std::pair<unsigned,Clock::time_point>> retryStages;
+    Clock::time_point nextSend{},nextApply{},nextSummary{},nextDump{};
     bool hadConnected=false;
+    void RequestReport() { reportRequested=true; nextSend={}; }
 
     void Reset()
     {
         remote.clear(); localRows.clear(); decisions.clear(); attempted.clear();
-        nextSend=nextApply=nextSummary={}; hadConnected=false;
+        assemblies.clear(); assemblySeen.clear(); combinedLabels.clear(); retryStages.clear(); reportRequested=true;
+        nextSend=nextApply=nextSummary=nextDump={}; hadConnected=false;
     }
 
     std::vector<std::string_view> Split(std::string_view s,char separator)
@@ -210,7 +230,7 @@ namespace PartyJournal
     {
         if (!o->numTargets) return "none";
         auto targets=Journal::Targets(q,o);
-        if (targets.empty() || targets.size()>700 || targets.find_first_of("~:\n\r")!=std::string::npos) return "-";
+        if (targets.empty() || targets.size()>700 || targets.find_first_of("|~:\n\r")!=std::string::npos) return "-";
         return targets;
     }
 
@@ -256,23 +276,6 @@ namespace PartyJournal
         return cfg.mergeQuestJournal && cfg.syncQuests && cfg.catchUpOnJoin && Net::IsConnected() && State::inGame;
     }
 
-    void Receive(std::string_view payload,const Net::Incoming& in)
-    {
-        if (!Enabled() || !in.sender || in.sender==Net::Connection() || payload.size()>16000) return;
-        const auto now=Clock::now();
-        for (auto line:Split(payload.substr(7),'\n')) {
-            auto row=Decode(line);
-            if (!row) continue;
-            auto key=std::make_pair(in.sender,Lower(row->key.ToString()));
-            auto found=remote.find(key);
-            if (found!=remote.end() && found->second.wire==line) {
-                found->second.received=now;
-            } else if (found!=remote.end() || remote.size()<kMaxJournal) {
-                remote.insert_or_assign(std::move(key),Remote{std::move(*row),now,now,std::string(line)});
-            }
-        }
-    }
-
     void Report(const std::string& key,std::string detail)
     {
         if (decisions.contains(key) && decisions[key]==detail) return;
@@ -281,23 +284,170 @@ namespace PartyJournal
         SKSE::log::info("[PARTYJOURNAL] {} {}",key,detail);
     }
 
+    // MERGE3 is an atomic, chunked snapshot. A partial or malformed snapshot
+    // must not erase the old journal or feed stage updates.
+    void Receive(std::string_view payload,const Net::Incoming& in)
+    {
+        if (!Enabled() || !in.sender || in.sender==Net::Connection() || payload.size()>16000) return;
+        const auto sep=payload.find('\n');
+        if (sep==payload.npos) return;
+        auto header=SplitFields(payload.substr(0,sep));
+        std::uint64_t serial{};unsigned index{},total{};
+        if (header.size()!=4 || header[0]!="MERGE3" ||
+            !BetaRules::Read(header[1],serial) || !BetaRules::Read(header[2],index) ||
+            !BetaRules::Read(header[3],total)) return;
+        const auto now=Clock::now();
+        if (!assemblies.contains(in.sender) && assemblies.size()>=16) return;
+        assemblySeen[in.sender]=now;
+        auto complete=assemblies[in.sender].Accept(serial,index,total,payload.substr(sep+1));
+        if (!complete) return;
+        Rows parsed;
+        for (const auto& body:*complete) {
+            if (body.empty()) continue;
+            for (auto line:Split(body,'\n')) {
+                auto row=Decode(line);
+                if (!row || parsed.size()>=kMaxJournal) {
+                    Report("wire",std::format("rejected malformed snapshot sender={} serial={} line length={} fields={}",in.sender,serial,line.size(),SplitFields(line).size()));
+                    return;
+                }
+                auto name=Lower(row->key.ToString());
+                if (!parsed.emplace(name,std::move(*row)).second) {
+                    Report("wire",std::format("rejected duplicate snapshot row {}",name)); return;
+                }
+            }
+        }
+        // Replace only this sender's records, preserving stabilisation timestamps
+        // for unchanged rows. An empty complete snapshot removes stale goals.
+        std::erase_if(remote,[&](const auto& v){return v.first.first==in.sender && !parsed.contains(v.first.second);});
+        for (auto& [name,row]:parsed) {
+            auto key=std::make_pair(in.sender,name);
+            auto wire=Encode(row);
+            auto found=remote.find(key);
+            if (found!=remote.end() && found->second.wire==wire) found->second.received=now;
+            else if (found!=remote.end() || remote.size()<kMaxJournal)
+                remote.insert_or_assign(std::move(key),Remote{std::move(row),now,now,std::move(wire)});
+        }
+        Report("peer snapshot "+std::to_string(in.sender),std::format("complete rows={}",parsed.size()));
+    }
+
     void Send(const Rows& rows)
     {
-        std::string packet="MERGE2\n";
-        unsigned count=0, skipped=0;
+        std::vector<std::string> chunks(1);
+        unsigned count=0, skipped=0, failed=0;
         for (const auto& [key,row]:rows) {
             auto line=Encode(row);
-            if (line.size()>kMaxRow) { ++skipped; continue; }
-            if (packet.size()+line.size()+1>12000) {
-                Net::Broadcast(kChannel,packet);
-                packet="MERGE2\n";
+            if (line.size()>kMaxRow || line.find('\n')!=std::string::npos || !Decode(line)) {
+                ++skipped; Report(key,"not exported: invalid or oversized row"); continue;
             }
-            if (packet.size()>7) packet+='\n';
-            packet+=line;
+            if (chunks.back().size()+line.size()+1>PartySnapshotRules::maxBody) {
+                if (chunks.size()>=PartySnapshotRules::maxChunks) { ++skipped; continue; }
+                chunks.emplace_back();
+            }
+            if (!chunks.back().empty()) chunks.back()+='\n';
+            chunks.back()+=line;
             ++count;
         }
-        if (packet.size()>7) Net::Broadcast(kChannel,packet);
-        Report("snapshot",std::format("local journal records={} exported={} oversized={}",rows.size(),count,skipped));
+        const auto serial=static_cast<std::uint64_t>(Clock::now().time_since_epoch().count());
+        for (std::size_t i=0;i<chunks.size();++i)
+            if (!Net::Broadcast(kChannel,std::format("MERGE3|{}|{}|{}\n{}",serial,i,chunks.size(),chunks[i]))) ++failed;
+        Report("snapshot",std::format("local journal records={} exported={} omitted={} chunks={} failed={}",rows.size(),count,skipped,chunks.size(),failed));
+    }
+
+    std::string CleanColumn(std::string s)
+    {
+        for (auto& c:s) if (c=='\t' || c=='\r' || c=='\n') c=' ';
+        return s;
+    }
+
+    std::string Describe(const Row* r)
+    {
+        if (!r) return "ABSENT";
+        std::string history,goals;
+        for (auto v:r->history) { if (!history.empty()) history+=','; history+=std::to_string(v); }
+        for (const auto& [n,g]:r->goals) { if (!goals.empty()) goals+=';'; goals+=std::format("{}={}",n,g.state); }
+        return std::format("stage={} instance={} running={} complete={} failed={} tracked={} historyValid={} [{}] goals [{}] aliases={}",
+            r->stage,r->instance,(r->flags&kRunning)!=0,(r->flags&kComplete)!=0,(r->flags&kFailed)!=0,
+            (r->flags&kTracked)!=0,(r->flags&kHistoryValid)!=0,history,goals,r->aliases);
+    }
+
+    void Dump()
+    {
+        auto folder=SKSE::log::log_directory();
+        if (!folder) return;
+        auto path=*folder/"TogetherSync-PartyJournal.tsv";
+        std::ofstream out(path,std::ios::binary|std::ios::trunc);
+        if (!out) { SKSE::log::warn("[PARTYJOURNAL] could not open report"); return; }
+        out<<"\xEF\xBB\xBFQuest\tEditorID\tFormKey\tPeerConnection\tLocal\tPeer\tStatus\tDecision\n";
+        // Sort by actual title, then stable plugin + local FormID, independent of
+        // journal order and tracking. Include all displayed/completed/failed rows.
+        struct Entry { std::string title,editor,key; STRPM::ConnectionID peer{}; const Row* here{}; const Row* there{}; };
+        std::vector<Entry> rows;
+        std::set<std::string> seen;
+        auto add=[&](const std::string& k,STRPM::ConnectionID peer,const Row* here,const Row* there){
+            const auto* r=here?here:there;
+            auto* q=r->key.Resolve<RE::TESQuest>();
+            const auto* editor=q?q->GetFormEditorID():nullptr;
+            rows.push_back({FormName(q),editor?editor:"",k,peer,here,there});
+        };
+        for (const auto& [id,r]:remote) {
+            auto here=localRows.find(id.second);
+            add(id.second,id.first,here==localRows.end()?nullptr:&here->second,&r.row);
+            seen.insert(id.second);
+        }
+        for (const auto& [k,r]:localRows) if (!seen.contains(k)) add(k,0,&r,nullptr);
+        std::sort(rows.begin(),rows.end(),[](const auto& a,const auto& b){
+            return std::make_tuple(Lower(a.title),a.key,a.peer)<std::make_tuple(Lower(b.title),b.key,b.peer);
+        });
+        for (const auto& e:rows) {
+            const char* status=!e.here?"PEER_ONLY":!e.there?"LOCAL_ONLY":
+                e.here->stage!=e.there->stage || e.here->history!=e.there->history?"STAGE_DIFF":
+                Encode(*e.here)!=Encode(*e.there)?"OBJECTIVE_OR_TRACKING_DIFF":"MATCH";
+            out<<CleanColumn(e.title)<<'\t'<<CleanColumn(e.editor)<<'\t'<<e.key<<'\t'<<e.peer<<'\t'
+               <<CleanColumn(Describe(e.here))<<'\t'<<CleanColumn(Describe(e.there))<<'\t'<<status<<'\t'
+               <<CleanColumn(decisions.contains(e.key)?decisions.at(e.key):"")<<'\n';
+        }
+        if (out) SKSE::log::info("[PARTYJOURNAL] alphabetical comparison written: {} rows (TogetherSync-PartyJournal.tsv)",rows.size());
+    }
+
+    // Independent fallback for portable targets of a tracked peer quest.
+    // These are HUD labels only, not quest instances or native map registrations.
+    void RefreshLabels()
+    {
+        combinedLabels=Journal::Markers::labels;
+        if (!Settings::Get().partyQuestTargetLabels || !Settings::Get().questTargetLabels || !Enabled()) return;
+        auto* player=RE::PlayerCharacter::GetSingleton();
+        if (!player) return;
+        std::set<RE::FormID> added;
+        for(const auto& h:combinedLabels) if(auto ref=h.get()) added.insert(ref->GetFormID());
+        for(const auto& [id,r]:remote) {
+            if (combinedLabels.size()>=128 || Clock::now()-r.received>12s ||
+                !(r.row.flags&kRunning) || !(r.row.flags&kTracked)) continue;
+            // Do not show a different branch of a locally completed/failed quest.
+            auto* q=r.row.key.Resolve<RE::TESQuest>();
+            if (!Journal::Allowed(q) || q->IsCompleted() || Flag(q,RE::QuestFlag::kFailed)) continue;
+            for(const auto& [n,g]:r.row.goals) {
+                if (g.state!=1 || g.targets=="none" || g.targets=="-") continue;
+                for(auto target:Split(g.targets,',')) {
+                    auto f=Split(target,';');
+                    unsigned slot{};
+                    if(f.size()!=3 || combinedLabels.size()>=128 || !BetaRules::Read(f[0],slot)) continue;
+                    bool unconditional=false;
+                    for(auto* o:q->objectives) {
+                        if(!o || o->index!=n || !o->targets || o->numTargets>Journal::kMaxTargets) continue;
+                        for(std::uint32_t j=0;j<o->numTargets;++j) {
+                            auto* t=o->targets[j];
+                            if(t && t->alias==slot && !static_cast<bool>(t->conditions)) unconditional=true;
+                        }
+                    }
+                    if(!unconditional) continue;
+                    auto key=FormKey::Parse(f[1],f[2]);
+                    auto* ref=key?key->Resolve<RE::TESObjectREFR>():nullptr;
+                    if(ref && ref!=player && !ref->IsDeleted() && !ref->IsDisabled() && ref->Is3DLoaded() &&
+                        ref->GetPosition().GetDistance(player->GetPosition())<6000.f && added.insert(ref->GetFormID()).second)
+                        combinedLabels.push_back(ref->CreateRefHandle());
+                }
+            }
+        }
     }
 
     bool SafeStart(RE::TESQuest* q,const Row& peer)
@@ -329,7 +479,7 @@ namespace PartyJournal
     {
         if (!(peer.flags&kRunning) || !(peer.flags&kDisplayed) || !q->IsEnabled() || q->IsCompleted() ||
             q->GetCurrentStageID()!=peer.stage || q->currentInstanceID!=peer.instance) return false;
-        unsigned actions=0;
+        unsigned actions=0; bool matchedGoal=false;
         auto* player=RE::PlayerCharacter::GetSingleton();
         if (!player) return false;
         const auto& journal=player->GetPlayerRuntimeData().objectives;
@@ -340,6 +490,7 @@ namespace PartyJournal
                 if (!o || o->index!=n || TargetSignature(q,o)!=g.targets) continue;
                 const auto state=static_cast<unsigned>(o->state.get());
                 if (state!=0 && state!=1) break;
+                matchedGoal=true;
                 if (std::any_of(journal.begin(),journal.end(),[&](const auto& inst){
                     return inst.Objective==o && inst.instanceID==peer.instance &&
                         static_cast<unsigned>(inst.InstanceState)!=0;
@@ -352,7 +503,7 @@ namespace PartyJournal
                 break;
             }
         }
-        if (Settings::Get().shareJournalTracking && (peer.flags&kTracked) && !q->IsActive() &&
+        if (matchedGoal && Settings::Get().shareJournalTracking && (peer.flags&kTracked) && !q->IsActive() &&
             attempted.emplace(q->GetFormID(),peer.instance,peer.stage,1).second) {
             ObjectiveCall(q,"SetActive",true);
             ++actions;
@@ -372,9 +523,19 @@ namespace PartyJournal
         auto* player=RE::PlayerCharacter::GetSingleton();
         if (!player || !Journal::Markers::SafeMenu() || player->IsInCombat()) return;
         if (now<nextSend && now<nextApply) return;
-        if (now>=nextSend) { nextSend=now+8s; localRows=Collect(); Send(localRows); }
+        if (now>=nextSend) {
+            nextSend=now+8s; localRows=Collect(); Send(localRows);
+            if (!remote.empty() && (reportRequested || now>=nextDump)) {
+                Dump(); reportRequested=false; nextDump=now+30s;
+            }
+        }
+        RefreshLabels();
         const auto& local=localRows;
         std::erase_if(remote,[&](const auto& pair){return now-pair.second.received>30s;});
+        std::erase_if(assemblySeen,[&](const auto& pair){
+            if (now-pair.second<=60s) return false;
+            assemblies.erase(pair.first); return true;
+        });
         if (now>=nextSummary) {
             nextSummary=now+15s;
             std::set<std::string> peers;
@@ -384,16 +545,17 @@ namespace PartyJournal
             for (const auto& [k,r]:local) if (r.flags&kDisplayed) { ++localActive; if (!peers.contains(k)) ++localOnly; }
             Report("comparison",std::format("local active={} peer active={} missing here={} local only={}",localActive,peers.size(),missing,localOnly));
         }
-        if (now<nextApply) return;
+        if (Settings::Get().mergeJournalReportOnly || now<nextApply) return;
         nextApply=now+2s;
         for (const auto& [id,r]:remote) {
             // Do not act on old packets or before the vanilla sync has had a
             // chance to process the same quest event.
-            if (now-r.received>5s || now-r.changed<1500ms) continue;
+            if (now-r.received>6500ms || now-r.changed<1500ms) continue;
             const auto& p=r.row;
             if (!(p.flags&kHistoryValid)) { Report(id.second,"peer history could not be verified; unchanged"); continue; }
             auto* q=p.key.Resolve<RE::TESQuest>();
-            if (!Journal::Allowed(q) || Busy(q)) continue;
+            if (!Journal::Allowed(q)) { Report(id.second,"not merged: missing local form or configured blocklist"); continue; }
+            if (Busy(q)) { Report(id.second,"not merged: active quest scene or startup"); continue; }
             const auto cached=local.find(id.second);
             if (cached!=local.end() && q->GetCurrentStageID()==p.stage &&
                 q->currentInstanceID==p.instance && cached->second.history==p.history &&
@@ -418,23 +580,36 @@ namespace PartyJournal
                 OneShot(q),SafeStart(q,p),sameInstance,compatible,true,stage,history->reached};
             PartyJournalRules::Peer peer{static_cast<bool>(p.flags&kRunning),static_cast<bool>(p.flags&kComplete),
                 static_cast<bool>(p.flags&kFailed),static_cast<std::uint16_t>(p.stage),p.history};
-            auto action=PartyJournalRules::Plan(l,peer);
+            const bool replay=Settings::Get().replayQuestHistory;
+            const bool singleRepeatable=replay && ProgressEligible(q) && running &&
+                cached!=local.end() && (cached->second.flags&kDisplayed) && (p.flags&kDisplayed);
+            auto decision=PartyJournalRules::Next(l,peer,replay,singleRepeatable);
+            auto action=decision.action;
             if (action==Action::advance) {
-                if (!attempted.emplace(q->GetFormID(),p.instance,p.stage,0).second) continue;
-                if (ApplyStage(q,static_cast<std::uint16_t>(p.stage))) {
-                    Report(id.second,std::format("applied confirmed stage {}",p.stage));
+                const AttemptKey attempt{q->GetFormID(),p.instance,decision.stage,0};
+                if (attempted.contains(attempt)) continue;
+                auto& retry=retryStages[attempt];
+                if (retry.first>=3 || now<retry.second) continue;
+                ++retry.first;retry.second=now+8s;
+                if (ApplyStage(q,decision.stage)) {
+                    attempted.insert(attempt); retryStages.erase(attempt);
+                    Report(id.second,std::format("applied confirmed stage {} of {} pending={} peerStage={}",decision.stage,FormName(q),decision.pending,p.stage));
+                    Notify(std::format("Quest progressed: {}",FormName(q)));
+                    nextSend=std::min(nextSend,now+4s);
                     return; // one script-changing operation per interval
                 }
-                Report(id.second,std::format("stage {} not applied; left unchanged",p.stage));
+                Report(id.second,std::format("stage {} not applied; left unchanged",decision.stage));
             } else if (action==Action::start && (p.flags&kDisplayed)) {
-                if (Start(q)) return;
+                if (Start(q)) { nextSend=std::min(nextSend,now+4s); Notify(std::format("Shared quest started: {}",FormName(q))); return; }
                 Report(id.second,"compatible start did not succeed; left unchanged");
-            } else if (running && compatible && sameInstance && history->reached==p.history &&
+            } else if (running && sameInstance && history->reached==p.history &&
                        stage==p.stage && !terminal) {
                 if (RepairGoals(q,p,id.second)) return;
             } else if ((p.flags&kDisplayed) && (!running || stage!=p.stage || !compatible || !sameInstance)) {
-                Report(id.second,std::format("not merged: localStage={} peerStage={} running={} terminal={} oneShot={} fresh={} safeStart={} instanceMatch={} aliasesMatch={} localHistory={} peerHistory={}",
-                    stage,p.stage,running,terminal,l.oneShot,l.fresh,l.safeStart,sameInstance,compatible,history->reached.size(),p.history.size()));
+                Stages missing;
+                std::set_difference(p.history.begin(),p.history.end(),history->reached.begin(),history->reached.end(),std::back_inserter(missing));
+                Report(id.second,std::format("not merged: {} localStage={} peerStage={} running={} terminal={} oneShot={} fresh={} safeStart={} instanceMatch={} aliasesMatch={} localHistory={} peerHistory={} stagesMissingHere={} localAliases={} peerAliases={}",
+                    FormName(q),stage,p.stage,running,terminal,l.oneShot,l.fresh,l.safeStart,sameInstance,compatible,history->reached.size(),p.history.size(),missing.size(),aliases,p.aliases));
             }
         }
     }

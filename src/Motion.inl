@@ -3,8 +3,8 @@ using MotionClock = std::chrono::steady_clock;
 constexpr char motionChannel[] = "togethersync.motion.v1";
 struct Motion {
 	RE::ObjectRefHandle handle;
-	Transform previous{}, target{};
-	MotionClock::time_point sampled{}, sent{}, expires{}, released{}, received{}, finalUntil{};
+	Transform previous{}, target{}, blendFrom{};
+	MotionClock::time_point sampled{}, sent{}, expires{}, released{}, received{}, finalUntil{}, lastRender{};
 	std::uint64_t owner{}, seq{};
 	unsigned priority{};
 	bool held{};
@@ -44,6 +44,7 @@ void GrabMotion(RE::TESObjectREFR* ref, bool held)
 	if (!EnabledMotion() || !ref || !IsMovableObject(ref) || ref->HasQuestObject()) return;
 	auto& m = Track(ref);
 	m.held = held;
+    if (held) { m.received={}; m.lastRender={}; }
 	m.released = MotionClock::now() + 1800ms;
 	m.sent = {};
 }
@@ -53,7 +54,8 @@ void Settle(RE::TESObjectREFR* ref, const Transform& finalPose)
 	if (auto it=moving.find(ref->GetFormID()); it!=moving.end()) {
 		auto& m=it->second;
 		if (m.held) return;
-		m.previous=m.target=finalPose;
+		m.previous=m.target=m.blendFrom=finalPose;
+        m.lastRender={};
 		m.received={};
 		m.sampled=MotionClock::now();
 		m.finalUntil=m.sampled+250ms;
@@ -91,8 +93,11 @@ void ReceiveMotion(Net::Incoming&& msg)
 			auto now = MotionClock::now();
 			if (m.owner == in.sender && seq <= m.seq) continue;
 			if (m.held || now<m.finalUntil || (m.expires > now && !BetaRules::Wins(priority,in.sender,m.priority,m.owner))) continue;
-			m.owner=in.sender;
-			m.priority=priority;
+			// Interpolate from the pose actually rendered locally, not from a
+            // guessed extrapolation of the remote physics simulation.
+            m.blendFrom=TransformOf(ref);
+            m.owner=in.sender;
+            m.priority=priority;
 			m.seq=seq;
 			m.target=*t;
 			m.received=now;
@@ -105,7 +110,7 @@ void MotionTick()
 {
 	auto now=MotionClock::now();
 	if (now<nextMotion) return;
-	nextMotion=now+33ms;
+	nextMotion=now+(Settings::Get().smoothObjectMotion?16ms:33ms);
 	if (!EnabledMotion() || !Net::IsConnected()) { moving.clear(); return; }
 	auto place=OurPlace();
 	if (place!=motionPlace) { moving.clear(); motionPlace=place; nextDiscovery={}; }
@@ -130,14 +135,37 @@ void MotionTick()
 		auto t=TransformOf(r.get());
 		const auto remote=m.owner && m.owner!=self && m.expires>now && !m.held;
 		if (remote) {
-			if (applied<6 && now-m.received < 220ms && now-m.sent >= 65ms && Eligible(r.get())) {
-				auto goal=m.target;
-				if (now-m.received < 90ms) goal.pos=t.pos+(goal.pos-t.pos)*0.65f;
-				ApplyTransform(r.get(),goal);
-				++applied;
-				if (now-m.received >= 90ms) m.received={};
-				m.sent=now;
-			}
+            // Smooth using the current branch's native 3D/physics transform.
+            // Limit native corrections per tick and keep the normal network
+            // rate limits and ownership leases unchanged.
+            if (Settings::Get().smoothObjectMotion) {
+                if (applied<4 && m.received!=MotionClock::time_point{} &&
+                    now-m.received<300ms && now-m.lastRender>=16ms && Eligible(r.get())) {
+                    const float elapsed=std::chrono::duration<float,std::milli>(now-m.received).count();
+                    const auto alpha=MotionRules::Alpha(elapsed);
+                    Transform goal=m.target;
+                    if (alpha<1.f) {
+                        const auto& a=m.blendFrom;const auto& b=m.target;
+                        goal.pos={MotionRules::Axis(a.pos.x,b.pos.x,alpha),
+                                  MotionRules::Axis(a.pos.y,b.pos.y,alpha),
+                                  MotionRules::Axis(a.pos.z,b.pos.z,alpha)};
+                        goal.angle={MotionRules::Angle(a.angle.x,b.angle.x,alpha),
+                                    MotionRules::Angle(a.angle.y,b.angle.y,alpha),
+                                    MotionRules::Angle(a.angle.z,b.angle.z,alpha)};
+                    }
+                    ApplyTransform(r.get(),goal);
+                    ++applied;
+                    m.lastRender=now;
+                    if (alpha>=1.f) m.received={};
+                }
+            } else if (applied<6 && now-m.received < 220ms && now-m.sent >= 65ms && Eligible(r.get())) {
+                auto goal=m.target;
+                if (now-m.received < 90ms) goal.pos=t.pos+(goal.pos-t.pos)*0.65f;
+                ApplyTransform(r.get(),goal);
+                ++applied;
+                if (now-m.received >= 90ms) m.received={};
+                m.sent=now;
+            }
 			m.previous=t;
 			m.sampled=now;
 			continue;

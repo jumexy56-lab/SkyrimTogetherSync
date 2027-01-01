@@ -1,6 +1,7 @@
 #include "ItemSync.h"
 #include "Beta.h"
 #include "BetaRules.h"
+#include "MotionRules.h"
 
 #include "FormKey.h"
 #include "ItemCodec.h"

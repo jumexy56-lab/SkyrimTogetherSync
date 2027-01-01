@@ -8,6 +8,7 @@ namespace TS
 	struct Settings
 	{
 		bool liveMotion{ true };
+        bool smoothObjectMotion{ false }; // independent experimental interpolation
 		bool dialogue{ true };
 		bool diagnostics{ true };
 		bool seats{ true };
@@ -71,6 +72,9 @@ namespace TS
 		bool allowLowerStages{ false };
         bool shareJournalTracking{ true };
         bool mergeQuestJournal{ false }; // opt-in, test on backed-up saves
+        bool replayQuestHistory{ false };
+        bool mergeJournalReportOnly{ false };
+        bool partyQuestTargetLabels{ false };
         bool repairJournalObjectives{ false };
         bool restoreQuestMarkers{ false };
         bool trackMiscObjectives{ false };

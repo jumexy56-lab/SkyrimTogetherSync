@@ -7,14 +7,18 @@ namespace TS::PartyJournalRules
 {
     using Stages = std::vector<std::uint16_t>;
     enum class Action { none, start, advance, conflict };
+    struct Decision { Action action{Action::none}; std::uint16_t stage{}; unsigned pending{}; };
 
-    // Histories contain actual reached stages, sorted and unique. Do not equate
-    // a greater stage number with a more advanced or compatible branch.
     inline bool Extends(const Stages& local, const Stages& peer)
     {
         return std::includes(peer.begin(), peer.end(), local.begin(), local.end());
     }
-
+    inline bool StrictHistory(const Stages& s, std::uint16_t stage)
+    {
+        return (s.empty() ? stage==0 : s.back()==stage) &&
+            (s.empty() || s.front()!=0) &&
+            std::adjacent_find(s.begin(),s.end(),[](auto a,auto b){return a>=b;})==s.end();
+    }
     struct Local {
         bool running{}, terminal{}, fresh{}, oneShot{}, safeStart{}, sameInstance{}, sameAliases{}, idle{};
         std::uint16_t stage{};
@@ -25,33 +29,45 @@ namespace TS::PartyJournalRules
         std::uint16_t stage{};
         Stages history;
     };
-
-    inline Action Plan(const Local& local, const Peer& peer)
+    // A repeatable quest may only advance one stage when both running instances
+    // have the same complete portable alias fingerprint. Never start or replay it.
+    // Experimental multi-stage catch-up uses the observed set of reached stages
+    // as a strictly forward prefix. Sorted history is NOT proof of chronology;
+    // enable replay only for test saves, or explicitly reviewed quests.
+    inline Decision Next(const Local& local, const Peer& peer, bool replay=false, bool singleRepeatable=false)
     {
-        if (local.terminal || !local.idle || !local.oneShot || peer.failed ||
-            (!peer.running && !peer.terminal) || peer.history.empty()) return Action::none;
+        if (local.terminal || !local.idle || peer.failed ||
+            (!peer.running && !peer.terminal)) return {};
+        if (!local.oneShot && !singleRepeatable) return {};
         if (!local.running) {
-            // Starting a never-run fixed-reference quest can itself execute a
-            // startup stage. Only one initial nonzero reached stage is eligible.
-            if (!local.fresh || !local.safeStart || !peer.running || peer.terminal ||
-                local.stage || !local.history.empty()) return Action::conflict;
-            const auto count = std::count_if(peer.history.begin(),peer.history.end(),[](auto n){return n!=0;});
-            return count<=1 && (peer.stage==0 || peer.history.back()==peer.stage)
-                ? Action::start : Action::conflict;
+            if (!local.oneShot || !local.fresh || !local.safeStart || !peer.running || peer.terminal ||
+                local.stage || !local.history.empty()) return {Action::conflict};
+            if (!StrictHistory(peer.history,peer.stage)) return {Action::conflict};
+            if (peer.history.size()<=1 || (replay && peer.history.size()<=12))
+                return {Action::start};
+            return {Action::conflict};
         }
-        if (!local.sameInstance || !local.sameAliases) return Action::conflict;
-        if (local.history==peer.history) return Action::none;
-        if (!Extends(local.history,peer.history)) {
-            // Local side may simply be ahead; never rewind it.
-            return Extends(peer.history,local.history) ? Action::none : Action::conflict;
-        }
-        // Exactly one new stage, and it is the peer's current forward stage.
-        // Replaying unordered history or forcing a different branch is unsafe.
-        unsigned missing=0; std::uint16_t next{};
-        for (auto n:peer.history) {
-            if (!std::binary_search(local.history.begin(),local.history.end(),n)) { ++missing; next=n; }
-        }
-        if (missing==1 && next==peer.stage && next>local.stage) return Action::advance;
-        return Action::conflict;
+        if (!local.sameInstance || !local.sameAliases) return {Action::conflict};
+        if (local.history==peer.history) return {};
+        if (!Extends(local.history,peer.history))
+            return Extends(peer.history,local.history) ? Decision{} : Decision{Action::conflict};
+        Stages missing;
+        for (auto n:peer.history)
+            if (!std::binary_search(local.history.begin(),local.history.end(),n)) missing.push_back(n);
+        if (missing.size()==1 && missing.front()==peer.stage && missing.front()>local.stage)
+            return {Action::advance,missing.front(),1};
+        if (!replay || !local.oneShot || missing.empty() || missing.size()>12 ||
+            !StrictHistory(local.history,local.stage) || !StrictHistory(peer.history,peer.stage) ||
+            local.history.size()>peer.history.size() ||
+            !std::equal(local.history.begin(),local.history.end(),peer.history.begin()) ||
+            missing.front()<=local.stage)
+            return {Action::conflict};
+        return {Action::advance,missing.front(),static_cast<unsigned>(missing.size())};
+    }
+    inline Action Plan(const Local& local,const Peer& peer)
+    {
+        // Original non-experimental API and its tests.
+        if (peer.history.empty()) return Action::none;
+        return Next(local,peer).action;
     }
 }
