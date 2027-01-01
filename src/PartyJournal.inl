@@ -522,15 +522,120 @@ namespace PartyJournal
 
 #include "PartyGuides.inl"
 
+    // Read-only evidence from both actual journal instances. A missing
+    // fingerprint does not mean aliases disagree; use exact portable goals
+    // for the reviewed cases, never if any common known target differs.
+    bool KnownTarget(std::string_view s) { return s!="-" && s!="none" && !s.empty(); }
+    bool ConflictingGoals(const Row& here,const Row& there)
+    {
+        for (const auto& [n,g]:here.goals) {
+            const auto other=there.goals.find(n);
+            if (other!=there.goals.end() && KnownTarget(g.targets) && KnownTarget(other->second.targets) &&
+                g.targets!=other->second.targets) return true;
+        }
+        return false;
+    }
+    bool MatchingGoals(const Row& here,const Row& there)
+    {
+        bool positive=false;
+        for (const auto& [n,g]:here.goals) {
+            auto it=there.goals.find(n);
+            if (it==there.goals.end() || !KnownTarget(g.targets) || !KnownTarget(it->second.targets)) continue;
+            if (g.targets!=it->second.targets) return false;
+            positive=true;
+        }
+        return positive;
+    }
+    bool IsKey(const FormKey& key,std::string_view file,unsigned id)
+    { return Lower(key.file)==file && key.localID==id; }
+    bool ReviewedProgress(const FormKey& k)
+    {
+        return IsKey(k,"skyrim.esm",0xD7939) || IsKey(k,"skyrim.esm",0x94E3F) ||
+            IsKey(k,"ccbgssse059-ba_dragonplate.esl",0x824) ||
+            IsKey(k,"ccbgssse064-ba_elven.esl",0x819);
+    }
+    bool ReviewedTerminal(const Row& p)
+    {
+        return (IsKey(p.key,"skyrim.esm",0xD19B9) && p.stage==255) ||
+            (IsKey(p.key,"skyrim.esm",0x9380B) && p.stage==255) ||
+            (IsKey(p.key,"skyrim.esm",0xC7D1C) && p.stage==200) ||
+            (IsKey(p.key,"ccbgssse068-bloodfall.esl",0x80D) && p.stage==200);
+    }
+    bool TerminalEvidence(const Row& here,const Row& peer)
+    {
+        if (!ReviewedTerminal(peer) || (peer.flags&kDisplayed) || (peer.flags&kFailed) ||
+            ((peer.flags&kRunning) && !(peer.flags&kComplete))) return false;
+        bool found=false;
+        for (const auto& [n,g]:here.goals) {
+            auto other=peer.goals.find(n);
+            if (other!=peer.goals.end() && KnownTarget(g.targets) && KnownTarget(other->second.targets) &&
+                g.targets!=other->second.targets) return false;
+            if (g.state!=1) continue;
+            if (other==peer.goals.end() || other->second.state!=3) return false;
+            found=true;
+        }
+        return found;
+    }
+    bool DefinedTargetEvidence(RE::TESQuest* q,const Row& peer)
+    {
+        bool positive=false;
+        for (auto* o:q->objectives) {
+            if (!o) continue;
+            auto it=peer.goals.find(o->index);
+            if (it==peer.goals.end() || it->second.state!=1) continue;
+            const auto signature=TargetSignature(q,o);
+            if (!KnownTarget(signature) || !KnownTarget(it->second.targets)) continue;
+            if (signature!=it->second.targets) return false;
+            positive=true;
+        }
+        return positive;
+    }
+
+    bool ReviewedFresh(const FormKey& k)
+    {
+        return IsKey(k,"skyrim.esm",0x94E3F) || IsKey(k,"ccbgssse064-ba_elven.esl",0x819);
+    }
+    // A missing quest has no resolved runtime aliases. Compare the peer's
+    // displayed objective against forced reference definitions, rather than
+    // requiring every auxiliary alias in the quest to be filled.
+    bool ForcedTargetEvidence(RE::TESQuest* q,const Row& peer)
+    {
+        bool positive=false;
+        for (auto* o:q->objectives) {
+            if (!o || !o->targets || o->numTargets>Journal::kMaxTargets) continue;
+            const auto it=peer.goals.find(o->index);
+            if (it==peer.goals.end() || it->second.state!=1 || !KnownTarget(it->second.targets)) continue;
+            for (std::uint32_t j=0;j<o->numTargets;++j) {
+                auto* target=o->targets[j];
+                if (!target || static_cast<bool>(target->conditions)) continue;
+                for (auto* alias:q->aliases) {
+                    if (!alias || alias->aliasID!=target->alias ||
+                        alias->GetVMTypeID()!=RE::BGSRefAlias::VMTYPEID ||
+                        alias->fillType.get()!=RE::BGSBaseAlias::FILL_TYPE::kForced) continue;
+                    auto* refAlias=static_cast<RE::BGSRefAlias*>(alias);
+                    if (refAlias->conditions) continue;
+                    auto ref=refAlias->fillData.forced.forcedRef.get();
+                    auto key=RefKey(ref.get());
+                    if (key.empty() || key=="player") continue;
+                    if (!ContainsToken(it->second.targets,std::format("{};{}",target->alias,key))) return false;
+                    positive=true;
+                }
+            }
+        }
+        return positive;
+    }
+
     bool SafeStart(RE::TESQuest* q,const Row& peer)
     {
         using Type=RE::QUEST_DATA::Type;
         // Do not bypass main/faction/radiant/story-manager prerequisites.
-        if (!ProgressEligible(q) || !Settings::Get().syncQuestStarts || (q->GetType()!=Type::kSideQuest && q->GetType()!=Type::kMiscellaneous) ||
+        const bool reviewed=ReviewedFresh(peer.key);
+        if ((!ProgressEligible(q) && !reviewed) || !Settings::Get().syncQuestStarts ||
+            (!reviewed && q->GetType()!=Type::kSideQuest && q->GetType()!=Type::kMiscellaneous) ||
             q->eventID!=RE::QuestEvent::kNone || q->StartsEnabled() || q->alreadyRun ||
             static_cast<bool>(q->objConditions) || static_cast<bool>(q->storyManagerConditions)) return false;
         auto definition=AliasSignature(q,true);
-        return definition!="-" && peer.aliases==definition;
+        return (definition!="-" && peer.aliases==definition) || (reviewed && ForcedTargetEvidence(q,peer));
     }
 
     bool Start(RE::TESQuest* q)
@@ -549,7 +654,7 @@ namespace PartyJournal
     // completed or failed objective is never displayed as unfinished.
     bool RepairGoals(RE::TESQuest* q,const Row& peer,const std::string& key, bool sameAliases)
     {
-        if (!(peer.flags&kRunning) || !(peer.flags&kDisplayed) || !q->IsEnabled() || q->IsCompleted() ||
+        if (!(peer.flags&kRunning) || !q->IsEnabled() || q->IsCompleted() ||
             q->GetCurrentStageID()!=peer.stage || q->currentInstanceID!=peer.instance) return false;
         unsigned actions=0; bool matchedGoal=false;
         auto* player=RE::PlayerCharacter::GetSingleton();
@@ -569,7 +674,7 @@ namespace PartyJournal
                 const bool displayed=present && static_cast<unsigned>(inst->InstanceState)==1 && state==1;
                 const auto targets=TargetSignature(q,o);
                 const bool exact=g.targets!="-" && targets==g.targets;
-                if (PartyJournalRules::CanCompleteGoal(state,g.state,sameAliases && exact,displayed) &&
+                if (PartyJournalRules::CanCompleteGoal(state,g.state,exact && (sameAliases || KnownTarget(targets)),displayed) &&
                     attempted.emplace(q->GetFormID(),peer.instance,peer.stage,0x30000u+n).second) {
                     ObjectiveCall(q,"SetObjectiveCompleted",static_cast<int>(n),true);
                     SKSE::log::info("[PARTYJOURNAL] requested completion of confirmed objective {} index {}",key,n);
@@ -580,14 +685,14 @@ namespace PartyJournal
                 // Tracking is local presentation, not a transfer of an alias.
                 // Same current objective/history is sufficient to activate it.
                 if (displayed) matchedGoal=true;
-                if (!present && exact &&
+                if (!present && exact && (sameAliases || KnownTarget(targets)) &&
                     attempted.emplace(q->GetFormID(),peer.instance,peer.stage,n+2).second) {
                     ObjectiveCall(q,"SetObjectiveDisplayed",static_cast<int>(n),true,state==1);
                     SKSE::log::info("[PARTYJOURNAL] requested missing displayed objective {} index {}",key,n);
                     ++actions;
                     matchedGoal=true;
                 } else if (displayed && (peer.flags&kTracked) && Settings::Get().shareJournalTracking &&
-                    Settings::Get().partyQuestTargetLabels && CanRefreshMarker(player,q,o,g.registered) &&
+                    CanRefreshMarker(player,q,o,g.registered) &&
                     attempted.emplace(q->GetFormID(),peer.instance,peer.stage,0x20000u+n).second) {
                     // Let Skyrim evaluate conditions and rebuild its own target
                     // list. Never insert a conditional target or overwrite aliases.
@@ -626,8 +731,7 @@ namespace PartyJournal
                 Dump(); reportRequested=false; nextDump=now+30s;
             }
         }
-        RefreshLabels();
-        RefreshGuides(player);
+        // Native engine markers only; no custom map/HUD overlay.
         const auto& local=localRows;
         std::erase_if(assemblySeen,[&](const auto& pair){
             if (now-pair.second<=60s) return false;
@@ -670,14 +774,21 @@ namespace PartyJournal
                 continue;
             }
             const auto aliases=AliasSignature(q);
-            const bool compatible=aliases!="-" && aliases==p.aliases;
+            const bool fullAliasMatch=aliases!="-" && aliases==p.aliases;
+            const bool bothKnown=aliases!="-" && p.aliases!="-";
+            const bool reviewedProgress=ReviewedProgress(p.key);
+            const bool terminalEvidence=cached!=local.end() && TerminalEvidence(cached->second,p);
+            const bool goalEvidence=cached!=local.end() && MatchingGoals(cached->second,p);
+            const bool conflicting=cached!=local.end() && ConflictingGoals(cached->second,p);
+            const bool compatible=!conflicting && (fullAliasMatch || terminalEvidence || (!bothKnown &&
+                ((reviewedProgress && (goalEvidence || DefinedTargetEvidence(q,p))) || (OneShot(q) && goalEvidence))));
             const bool sameInstance=q->currentInstanceID==p.instance;
             const bool running=q->IsEnabled() && q->IsRunning();
             const bool terminal=q->IsCompleted() || Flag(q,RE::QuestFlag::kFailed);
             const auto stage=q->GetCurrentStageID();
             PartyJournalRules::Local l{running,terminal,!q->alreadyRun && !running && !terminal,
-                OneShot(q),SafeStart(q,p),sameInstance,compatible,true,stage,history->reached};
-            PartyJournalRules::Peer peer{static_cast<bool>(p.flags&kRunning),static_cast<bool>(p.flags&kComplete),
+                OneShot(q) || reviewedProgress || terminalEvidence,SafeStart(q,p),sameInstance,compatible,true,stage,history->reached};
+            PartyJournalRules::Peer peer{static_cast<bool>(p.flags&kRunning),static_cast<bool>(p.flags&kComplete) || terminalEvidence,
                 static_cast<bool>(p.flags&kFailed),static_cast<std::uint16_t>(p.stage),p.history};
             const bool replay=Settings::Get().replayQuestHistory;
             const bool singleRepeatable=replay && ProgressEligible(q) && running &&
@@ -689,6 +800,9 @@ namespace PartyJournal
                 (portable->localID==0xD055D || portable->localID==0xD789C || portable->localID==0x376EE);
             const bool seed=PartyJournalRules::CanSeedRunningJournal(l,peer,
                 ProgressEligible(q) || reviewed, (p.flags&kDisplayed)!=0, replay);
+            // V5: never execute a stage from a divergent history, even if it is
+            // the only missing entry. Reviewed final stages require proof from
+            // all currently displayed local goals and an exact history prefix.
             auto decision=PartyJournalRules::Next(l,peer,replay,singleRepeatable || seed);
             if (seed && decision.action==Action::advance)
                 Report(id.second,"compatible running quest missing first journal stage; applying confirmed stage");
@@ -712,7 +826,7 @@ namespace PartyJournal
                 Report(id.second,"compatible start did not succeed; left unchanged");
             } else if (running && sameInstance && history->reached==p.history &&
                        stage==p.stage && !terminal) {
-                if (RepairGoals(q,p,id.second,compatible)) return;
+                if (!conflicting && RepairGoals(q,p,id.second,compatible)) return;
             } else if ((p.flags&kDisplayed) && (!running || stage!=p.stage || !compatible || !sameInstance)) {
                 Stages missing;
                 std::set_difference(p.history.begin(),p.history.end(),history->reached.begin(),history->reached.end(),std::back_inserter(missing));

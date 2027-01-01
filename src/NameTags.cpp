@@ -1,8 +1,5 @@
 #include "NameTags.h"
 #include "QuestSync.h"
-#include <RE/M/MapMenu.h>
-#include <type_traits>
-#include <cmath>
 
 #include "FormKey.h"
 #include "Net.h"
@@ -460,83 +457,6 @@ namespace TS::NameTags
 					}
 				}
 
-                const auto partyGuides=QuestSync::GuideSnapshot();
-                // Optional local quest-target labels. The actual live target
-                // position is used, not a ping or another player's saved point.
-                // Keep a fixed pool of text fields and never mark unloaded cells.
-                if (settings.questTargetLabels && !ourPlace.empty()) {
-                    auto* ui = RE::UI::GetSingleton();
-                    int slot = 0;
-                    if (ui && !ui->GameIsPaused() && !ui->IsMenuOpen("Console") &&
-                        !ui->IsMenuOpen("Dialogue Menu") && !ui->IsMenuOpen("Loading Menu")) {
-                        for (const auto& handle : QuestSync::QuestMarkerRefs()) {
-                            if (slot >= 12) break;
-                            auto ref = handle.get();
-                            if (!ref || ref->IsDeleted() || ref->IsDisabled() ||
-                                !ref->Is3DLoaded() || PlaceKey(ref.get()) != ourPlace) continue;
-                            if (partyGuides && std::any_of(partyGuides->begin(),partyGuides->end(),[&](const auto& g){
-                                return g.party && !g.door && g.ref==ref->GetFormID();
-                            })) continue; // the party-only guide below uses a distinct gold label
-                            auto point = ref->GetPosition();
-                            const auto meters = ourPos.GetDistance(point) * kUnitsToMeters;
-                            if (meters > 100.0f) continue;
-                            auto* actor = ref->As<RE::Actor>();
-                            point.z += actor ? actor->GetHeight() + 35.0f : 30.0f;
-                            const auto screen = Project(camera, rect, point);
-                            if (!screen) continue;
-                            const auto key = std::format("quest:{}", slot++);
-                            if (auto* field = GetField(a_movie, key, kFieldWidth, 60.0, false, "center", settings.nameTagFontSize)) {
-                                const auto name = Html(FormName(actor ? static_cast<RE::TESForm*>(actor) : ref->GetBaseObject()));
-                                const auto label = std::format("<font color='#FFFFFF'>Quest: {}  {:.0f}m</font>", name, meters);
-                                Show(*field, label, screen->first - kFieldWidth / 2.0, screen->second - settings.nameTagFontSize * 1.5);
-                                shown.insert(key);
-                            }
-                        }
-                    }
-                }
-
-                // Value-only route hints from the party journal. Door hints
-                // point to a real linked teleport entrance, not the item behind it.
-                if (partyGuides) {
-                    const auto& points=partyGuides;
-                    auto* ui=RE::UI::GetSingleton();
-                    auto* ourCell=player->GetParentCell();
-                    auto* world=ourCell && !ourCell->IsInteriorCell()?player->GetWorldspace():nullptr;
-                    if (ui && ourCell && !ui->GameIsPaused() && !ui->IsMenuOpen("MapMenu") &&
-                        !ui->IsMenuOpen("Dialogue Menu") && !ui->IsMenuOpen("Loading Menu") &&
-                        !ui->IsMenuOpen("Console") && !ui->IsMenuOpen("Journal Menu")) {
-                        std::vector<std::pair<float,const QuestSync::GuidePoint*>> nearby;
-                        std::set<RE::FormID> used;
-                        for (const auto& g:*points) {
-                            if (world ? g.world!=world->GetFormID() : g.cell!=ourCell->GetFormID()) continue;
-                            const auto distance=ourPos.GetDistance(g.position)*kUnitsToMeters;
-                            if (distance>100.f || !used.insert(g.ref).second) continue;
-                            if (!g.party && !g.door) continue;
-                            nearby.emplace_back(distance,&g);
-                        }
-                        std::sort(nearby.begin(),nearby.end(),[](const auto& a,const auto& b){return a.first<b.first;});
-                        int slot=0;
-                        for (const auto& [meters,g]:nearby) {
-                            if (slot>=8) break;
-                            auto* ref=RE::TESForm::LookupByID<RE::TESObjectREFR>(g->ref);
-                            if (!ref || ref->IsDeleted() || ref->IsDisabled() || !ref->Is3DLoaded() ||
-                                PlaceKey(ref)!=ourPlace) continue;
-                            auto position=ref->GetPosition();
-                            auto* actor=ref->As<RE::Actor>();
-                            position.z+=g->door?105.f:actor?actor->GetHeight()+35.f:35.f;
-                            const auto screen=Project(camera,rect,position);
-                            if (!screen) continue;
-                            const auto key=std::format("entrance:{}",slot++);
-                            if (auto* field=GetField(a_movie,key,kFieldWidth,60.0,false,"center",settings.nameTagFontSize)) {
-                                Show(*field,std::format("<font color='#FFD58A'>{}: {}  {:.0f}m</font>",
-                                    g->door?(g->party?"Party entrance":"Quest entrance"):"Party quest",Html(g->text),meters),
-                                    screen->first-kFieldWidth/2.0,screen->second-settings.nameTagFontSize*1.5);
-                                shown.insert(key);
-                            }
-                        }
-                    }
-                }
-
                 // Pings.
 				if (settings.pings) {
 					int n = 0;
@@ -638,107 +558,6 @@ namespace TS::NameTags
 			InputSink() = default;
 		};
 
-        // A separate pool owned by the map movie. Never re-use cached HUD
-        // GFxValue objects in a different movie or retain a map object on close.
-        constexpr int kMapGuideSlots=40;
-        bool MapGuideField(RE::GFxMovieView* movie,int slot,bool create,RE::GFxValue& field)
-        {
-            const auto name=std::format("TSPartyGuide{}",slot);
-            auto path="_root."+name;
-            if (movie->GetVariable(&field,path.c_str()) && field.IsObject()) return true;
-            if (!create) return false;
-            RE::GFxValue root,depth;
-            if (!movie->GetVariable(&root,"_root") || !root.IsObject()) return false;
-            root.Invoke("getNextHighestDepth",&depth);
-            RE::GFxValue args[6]{name.c_str(),depth,0.0,0.0,330.0,39.0};
-            root.Invoke("createTextField",&field,args,6);
-            if (!field.IsObject()) movie->GetVariable(&field,path.c_str());
-            if (!field.IsObject()) return false;
-            field.SetMember("selectable",false);
-            field.SetMember("mouseEnabled",false);
-            field.SetMember("embedFonts",true);
-            field.SetMember("html",true);
-            return true;
-        }
-
-        template<class T> auto* RuntimePtr(T& value)
-        {
-            if constexpr (std::is_pointer_v<T>) return value;
-            else return std::addressof(value);
-        }
-        // CommonLib versions return either a pointer or a reference to
-        // runtime data. Read only the documented world/local-map state.
-        template<class M> RE::FormID MapWorld(M* menu)
-        {
-            if (!menu) return 0;
-            auto&& first=menu->GetRuntimeData();
-            auto&& second=menu->GetRuntimeData2();
-            auto* data=RuntimePtr(first);
-            auto* worldData=RuntimePtr(second);
-            if (!data || !worldData) return 0;
-            auto&& localData=data->localMapMenu.GetRuntimeData();
-            const auto* local=RuntimePtr(localData);
-            if (!local || local->showingMap || worldData->cameraSetupPending || !worldData->worldSpace) return 0;
-            return worldData->worldSpace->GetFormID();
-        }
-        void DrawPartyMap(RE::MapMenu* menu)
-        {
-            auto* movie=menu?menu->uiMovie.get():nullptr;
-            if (!movie) return;
-            const auto points=QuestSync::GuideSnapshot();
-            const auto world=points?MapWorld(menu):0;
-            auto* ui=RE::UI::GetSingleton();
-            auto* camera=world && ui && ui->IsMenuOpen("MapMenu") && !ui->IsMenuOpen("Loading Menu")?
-                RE::Main::WorldRootCamera():nullptr;
-            int slot=0;
-            if (camera && points) {
-                const auto rect=movie->GetVisibleFrameRect();
-                std::vector<std::pair<double,double>> drawn;
-                std::set<RE::FormID> seen;
-                RE::GFxValue fmt;
-                movie->CreateObject(&fmt,"TextFormat");
-                fmt.SetMember("font","$EverywhereMediumFont");
-                fmt.SetMember("align","center");
-                fmt.SetMember("size",14.0);
-                for (const auto& g:*points) {
-                    if (slot>=kMapGuideSlots) break;
-                    if (!g.party || g.world!=world || !seen.insert(g.ref).second) continue;
-                    const auto screen=Project(camera,rect,g.position);
-                    if (!screen) continue;
-                    // Avoid drawing multiple labels on each other.
-                    if (std::any_of(drawn.begin(),drawn.end(),[&](const auto& p){
-                        return std::abs(p.first-screen->first)<35.0 &&
-                            std::abs(p.second-screen->second)<20.0;
-                    })) continue;
-                    RE::GFxValue field;
-                    if (!MapGuideField(movie,slot,true,field)) break;
-                    const auto html=std::format("<font color='#FFD58A'>+ Party: {}</font>",Html(g.text));
-                    field.SetTextHTML(html.c_str());
-                    field.Invoke("setTextFormat",nullptr,&fmt,1);
-                    field.SetMember("_x",screen->first-165.0);
-                    field.SetMember("_y",screen->second-18.0);
-                    field.SetMember("_visible",true);
-                    drawn.push_back(*screen);
-                    ++slot;
-                }
-            }
-            // Never show cached markers on the local map or after disconnect.
-            for (int i=slot;i<kMapGuideSlots;++i) {
-                RE::GFxValue field;
-                if (MapGuideField(movie,i,false,field)) field.SetMember("_visible",false);
-            }
-        }
-        struct MapHook
-        {
-            static void AdvanceMovie(RE::MapMenu* menu,float interval,std::uint32_t time)
-            {
-                original(menu,interval,time);
-                try { DrawPartyMap(menu); }
-                catch (const std::exception& e) { SKSE::log::error("Party map guide: {}",e.what()); }
-            }
-            static inline REL::Relocation<decltype(AdvanceMovie)> original;
-        };
-
 		// ---- HUD hook: runs once per frame while the HUD is up ----
 
 		struct HUDHook
@@ -787,10 +606,7 @@ namespace TS::NameTags
 
 		REL::Relocation<std::uintptr_t> vtbl{ RE::VTABLE_HUDMenu[0] };
 		HUDHook::_AdvanceMovie = REL::Relocation<decltype(HUDHook::AdvanceMovie)>{ vtbl.write_vfunc(0x5, HUDHook::AdvanceMovie) };
-        if (!REL::Module::IsVR() && Settings::Get().partyQuestMapGuides) {
-            REL::Relocation<std::uintptr_t> mapVtbl{ RE::VTABLE_MapMenu[0] };
-            MapHook::original=REL::Relocation<decltype(MapHook::AdvanceMovie)>{mapVtbl.write_vfunc(0x5,MapHook::AdvanceMovie)};
-        }
 		SKSE::log::info("HUD overlay installed (name tags, party frames, pings on scan code {})", Settings::Get().pingKey);
 	}
 }
+

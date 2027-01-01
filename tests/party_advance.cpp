@@ -33,6 +33,19 @@ int main() {
     auto single=p;single.stage=20;single.history={10,20};
     assert(Next(l,single,false,true).stage==20);
     assert(Next(l,single,false,false).action==Action::none);
+    // A history with an inserted old branch stage must not replay even
+    // when the remote has just one additional stage.
+    Local gap{true,false,false,true,false,true,true,true,30,{10,30}};
+    Peer different{true,false,false,40,{10,20,30,40}};
+    assert(Next(gap,different,true).action==Action::conflict);
+    // Verified terminal catch-up is still forward and idempotent.
+    Local terminalCatchUp{true,false,false,true,false,true,true,true,40,{10,20,30,40}};
+    Peer terminalPeer{false,true,false,200,{10,20,30,40,100,200}};
+    assert(Next(terminalCatchUp,terminalPeer,true).stage==100);
+    terminalCatchUp.stage=100; terminalCatchUp.history.push_back(100);
+    assert(Next(terminalCatchUp,terminalPeer,true).stage==200);
+    terminalCatchUp.terminal=true;
+    assert(Next(terminalCatchUp,terminalPeer,true).action==Action::none);
     Local fresh{false,false,true,true,true,false,false,true,0,{}};
     assert(Next(fresh,p,true).action==Action::start);
     assert(Next(fresh,p,false).action==Action::conflict);

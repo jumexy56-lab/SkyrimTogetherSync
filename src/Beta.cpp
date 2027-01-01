@@ -199,16 +199,8 @@ namespace TS::Beta
 					seatKey == std::format("{}|{}", f[5], f[6]) && FurnitureState(actor)==f[4];
 				if (cfg.diagnostics && ((f[4] == "C") != actor->IsInCombat() || (f[4] == "D") != dead ||
 					(furnitureReport && !sameSeat))) SKSE::log::info("NPC {} differs: peer {}, local dead={} combat={} furniture={}", k->ToString(), f[4], dead, actor->IsInCombat(), seatKey);
-				if (!(dead && f[4] == "D" && cfg.corpses) && !(sameSeat && cfg.seats)) return;
-				RE::NiPoint3 pos{};
-				if (!BetaRules::Read(f[7], pos.x) || !BetaRules::Read(f[8], pos.y) || !BetaRules::Read(f[9], pos.z)) return;
-				if (!BetaRules::CanAlign(dead, sameSeat, actor->GetPosition().GetDistance(pos), actor->IsInCombat())) return;
-				const auto now = Clock::now();
-				auto& last = corrected[actor->GetFormID()];
-				if (now-last < 10s) return;
-				last = now;
-				actor->SetPosition(pos, false);
-				SKSE::log::info("NPC root correction {}", k->ToString());
+                // STR owns NPC position/animation. Do not teleport an actor's
+                // root while Havok or the native network driver owns it.
 			});
 		}
 

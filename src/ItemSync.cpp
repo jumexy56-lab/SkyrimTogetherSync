@@ -80,7 +80,8 @@ namespace TS::ItemSync
 		std::map<std::uint64_t, SharedItem> g_items;      // network ID -> item
 		std::map<RE::FormID, std::uint64_t> g_byRef;      // local copy -> network ID
 		std::set<std::string>               g_taken;      // placed items picked up (FormKeys)
-		std::map<std::uint64_t, std::string> g_pendingDrops;  // DROPs for places we aren't in
+		std::vector<RE::ObjectRefHandle> g_deferredTake;
+        std::map<std::uint64_t, std::string> g_pendingDrops;  // DROPs for places we aren't in
 		std::map<std::string, Transform>    g_pendingMoves;   // MOVEs for objects not loaded
 		std::vector<Settling>               g_settling;
 
@@ -171,14 +172,40 @@ namespace TS::ItemSync
 			return base && base->IsInventoryObject();
 		}
 
-		bool IsMovableObject(RE::TESObjectREFR* a_ref)
-		{
-			if (IsLooseItem(a_ref)) {
-				return true;
-			}
-			auto* base = a_ref && !a_ref->IsDeleted() && !a_ref->As<RE::Actor>() ? a_ref->GetBaseObject() : nullptr;
-			return base && base->Is(RE::FormType::MovableStatic);
-		}
+        bool IsMovableObject(RE::TESObjectREFR* ref)
+        {
+            // Never warp actors, collision statics, quest props or furniture.
+            return IsLooseItem(ref) && !ref->IsDisabled() && !ref->HasQuestObject();
+        }
+
+        RE::FormID motionCell{};
+        std::chrono::steady_clock::time_point motionStableSince{};
+        bool SafePhysics()
+        {
+            auto* p=RE::PlayerCharacter::GetSingleton();
+            auto* ui=RE::UI::GetSingleton();
+            if (!State::inGame || !Net::IsConnected() || !p || !p->Is3DLoaded() ||
+                !p->GetParentCell() || !ui || ui->GameIsPaused() ||
+                ui->IsMenuOpen("Loading Menu") || ui->IsMenuOpen("Main Menu") ||
+                ui->IsMenuOpen("Fader Menu") || ui->IsMenuOpen("MapMenu") ||
+                ui->IsMenuOpen("Journal Menu") || ui->IsMenuOpen("Dialogue Menu")) {
+                motionCell=0; motionStableSince={}; return false;
+            }
+            const auto now=std::chrono::steady_clock::now();
+            const auto cell=p->GetParentCell()->GetFormID();
+            if (cell!=motionCell) { motionCell=cell; motionStableSince=now; return false; }
+            return now-motionStableSince>=std::chrono::milliseconds(1250);
+        }
+
+        bool SafeTransform(RE::TESObjectREFR* ref,const Transform& t)
+        {
+            auto* p=RE::PlayerCharacter::GetSingleton();
+            return SafePhysics() && IsMovableObject(ref) && ref->Is3DLoaded() &&
+                p && ref->GetParentCell()==p->GetParentCell() &&
+                p->GetPosition().GetDistance(ref->GetPosition())<2200.f &&
+                ref->GetPosition().GetDistance(t.pos)<1200.f &&
+                p->GetPosition().GetDistance(t.pos)<2200.f;
+        }
 
 		void RemoveFromWorld(RE::TESObjectREFR* a_ref)
 		{
@@ -198,7 +225,7 @@ namespace TS::ItemSync
 
 		void ApplyTransform(RE::TESObjectREFR* a_ref, const Transform& a_t)
 		{
-			if (!IsMovableObject(a_ref)) {
+			if (!SafeTransform(a_ref,a_t)) {
 				return;
 			}
 			// Where someone else says it rests is the new normal; don't report it back.
@@ -206,6 +233,7 @@ namespace TS::ItemSync
 			g_lastSeen[a_ref->GetFormID()] = a_t.pos;
 			// Move the reference natively and warp its 3D and physics body to the new transform.
 			const float before = a_ref->GetPosition().GetDistance(a_t.pos);
+            if (before<1.5f && a_ref->GetAngle().GetDistance(a_t.angle)<0.02f) return;
 			a_ref->SetPosition(a_t.pos.x, a_t.pos.y, a_t.pos.z);
 			a_ref->SetAngle(a_t.angle);
 			if (a_ref->Is3DLoaded()) {
@@ -225,6 +253,11 @@ namespace TS::ItemSync
 
 		bool SpawnCopy(std::uint64_t a_id, const std::vector<std::string_view>& a_f)
 		{
+            if (a_f.size()<14) return false;
+            {
+                std::scoped_lock lock(g_lock);
+                if (g_items.contains(a_id)) return true;
+            }
 			// DROP|id|plugin|itemHex|count|place(3 fields)|x|y|z|ax|ay|az
 			const auto itemKey = std::format("{}|{}", a_f[2], a_f[3]);
 			auto*      item = ItemCodec::DecodeBase(itemKey);
@@ -232,7 +265,8 @@ namespace TS::ItemSync
 			std::from_chars(a_f[4].data(), a_f[4].data() + a_f[4].size(), count);
 			const auto t = ParseTransform(a_f, 8);
 			auto*      player = RE::PlayerCharacter::GetSingleton();
-			if (!item || !t || !player) {
+			if (!item || !t || !player || !SafePhysics() ||
+                player->GetPosition().GetDistance(t->pos)>3500.f) {
 				return false;
 			}
 			auto copy = player->PlaceObjectAtMe(item, false);
@@ -272,8 +306,10 @@ namespace TS::ItemSync
 				}
 			}
 			const auto place = std::format("{}|{}|{}", f[5], f[6], f[7]);
-			if (place == OurPlace()) {
-				SpawnCopy(*id, f);
+			if (SafePhysics() && place == OurPlace() && SpawnCopy(*id, f)) {
+                std::scoped_lock lock(g_lock);
+                g_pendingDrops.erase(*id);
+                return;
 			} else {
 				std::scoped_lock lock(g_lock);
 				g_pendingDrops[*id] = std::string(a_payload);
@@ -292,9 +328,10 @@ namespace TS::ItemSync
 					g_byRef.erase(local);
 				}
 			}
-			if (local) {
-				RemoveFromWorld(RE::TESForm::LookupByID<RE::TESObjectREFR>(local));
-			}
+            if (auto* ref=RE::TESForm::LookupByID<RE::TESObjectREFR>(local); local && IsLooseItem(ref)) {
+                if (SafePhysics() && ref->Is3DLoaded()) RemoveFromWorld(ref);
+                else if (g_deferredTake.size()<512) g_deferredTake.push_back(ref->CreateRefHandle());
+            }
 		}
 
 		void HandleTake(const std::string& a_refKey)
@@ -307,7 +344,7 @@ namespace TS::ItemSync
 			const auto f = SplitFields(a_refKey);
 			const auto key = f.size() >= 2 ? FormKey::Parse(f[0], f[1]) : std::nullopt;
 			// Not loaded right now: removed when its area loads (see Tick).
-			RemoveFromWorld(key ? key->Resolve<RE::TESObjectREFR>() : nullptr);
+			if (auto* ref=key ? key->Resolve<RE::TESObjectREFR>() : nullptr; SafePhysics() && ref && ref->Is3DLoaded() && !ref->HasQuestObject()) RemoveFromWorld(ref);
 		}
 
 		void HandleMove(const std::string& a_refKey, const Transform& a_t)
@@ -315,12 +352,7 @@ namespace TS::ItemSync
 			const auto f = SplitFields(a_refKey);
 			const auto key = f.size() >= 2 ? FormKey::Parse(f[0], f[1]) : std::nullopt;
 			auto*      ref = key ? key->Resolve<RE::TESObjectREFR>() : nullptr;
-			if (ref && ref->Is3DLoaded()) {
-				Settle(ref, a_t);
-			} else {
-				std::scoped_lock lock(g_lock);
-				g_pendingMoves[a_refKey] = a_t;
-			}
+			if (SafeTransform(ref,a_t)) Settle(ref,a_t);
 		}
 
 		void HandleMoveID(std::uint64_t a_id, const Transform& a_t)
@@ -330,16 +362,9 @@ namespace TS::ItemSync
 				std::scoped_lock lock(g_lock);
 				if (auto it = g_items.find(a_id); it != g_items.end()) {
 					local = it->second.localRef;
-				} else if (auto pending = g_pendingDrops.find(a_id); pending != g_pendingDrops.end()) {
-					// Not spawned here yet: update where it should appear.
-					auto f = SplitFields(pending->second);
-					if (f.size() >= 14) {
-						pending->second = std::format("DROP|{}|{}|{}|{}|{}|{}|{}|{}", f[1], f[2], f[3], f[4], f[5], f[6], f[7], Format(a_t));
-					}
-					return;
 				}
 			}
-			if (auto* ref = RE::TESForm::LookupByID<RE::TESObjectREFR>(local)) {
+			if (auto* ref = RE::TESForm::LookupByID<RE::TESObjectREFR>(local); SafeTransform(ref,a_t)) {
 				Settle(ref, a_t);
 			}
 		}
@@ -454,6 +479,7 @@ namespace TS::ItemSync
 					return RE::BSEventNotifyControl::kContinue;
 				}
 				auto* ref = a_event->ref.get();
+                if (!Net::IsConnected() || !IsMovableObject(ref)) return RE::BSEventNotifyControl::kContinue;
 				GrabMotion(ref, a_event->grabbed);
 				if (a_event->grabbed) return RE::BSEventNotifyControl::kContinue;
 				Settling s;
@@ -590,10 +616,11 @@ namespace TS::ItemSync
 			std::vector<Settling> keep;
 			for (auto& s : settling) {
 				auto ref = s.ref.get();
-				if (!ref || ref->IsDeleted() || ref->IsDisabled()) {
+				if (!ref || ref->IsDeleted() || ref->IsDisabled() || (!s.isDrop && !IsMovableObject(ref.get()))) {
 					continue;  // picked back up before it landed
 				}
-				const auto pos = ref->GetPosition();
+				if (!ref->Is3DLoaded() || PlaceOf(ref.get())!=OurPlace()) continue;
+                const auto pos = ref->GetPosition();
 				const auto age = now - s.since;
 				const bool still = pos.GetDistance(s.lastPos) < 2.0f;
 				if (!((age >= kMinSettle && still) || age >= kMaxSettle)) {
@@ -707,48 +734,47 @@ namespace TS::ItemSync
 		// Applies changes that were waiting for us to reach the right area.
 		void ProcessPending()
 		{
+            std::erase_if(g_deferredTake,[](const auto& h){
+                auto ref=h.get();
+                if (!ref || ref->IsDeleted() || ref->IsDisabled()) return true;
+                if (!ref->Is3DLoaded()) return false;
+                RemoveFromWorld(ref.get()); return true;
+            });
 			const auto place = OurPlace();
 			std::vector<std::pair<std::uint64_t, std::string>> drops;
 			std::vector<std::string>                            takes;
-			std::vector<std::pair<std::string, Transform>>      moves;
+			
 			{
 				std::scoped_lock lock(g_lock);
 				for (const auto& [id, payload] : g_pendingDrops) {
 					const auto f = SplitFields(payload);
-					if (f.size() >= 14 && std::format("{}|{}|{}", f[5], f[6], f[7]) == place) {
+                    const auto t=ParseTransform(f,8);
+                    if (f.size() >= 14 && std::format("{}|{}|{}", f[5], f[6], f[7]) == place &&
+                        t && RE::PlayerCharacter::GetSingleton()->GetPosition().GetDistance(t->pos)<3500.f) {
 						drops.emplace_back(id, payload);
 					}
 				}
 				takes.assign(g_taken.begin(), g_taken.end());
-				moves.assign(g_pendingMoves.begin(), g_pendingMoves.end());
+				g_pendingMoves.clear();
 			}
 			for (const auto& [id, payload] : drops) {
-				{
-					std::scoped_lock lock(g_lock);
-					g_pendingDrops.erase(id);
-				}
-				SpawnCopy(id, SplitFields(payload));
+                if (SpawnCopy(id, SplitFields(payload))) {
+                    std::scoped_lock lock(g_lock);
+                    g_pendingDrops.erase(id);
+                }
 			}
 			for (const auto& text : takes) {
 				const auto f = SplitFields(text);
 				const auto key = f.size() >= 2 ? FormKey::Parse(f[0], f[1]) : std::nullopt;
-				if (auto* ref = key ? key->Resolve<RE::TESObjectREFR>() : nullptr; ref && !ref->IsDeleted() && !ref->IsDisabled()) {
+				if (auto* ref = key ? key->Resolve<RE::TESObjectREFR>() : nullptr; ref && ref->Is3DLoaded() && !ref->HasQuestObject() && !ref->IsDeleted() && !ref->IsDisabled()) {
 					RemoveFromWorld(ref);
 				}
 			}
-			for (const auto& [text, t] : moves) {
-				const auto f = SplitFields(text);
-				const auto key = f.size() >= 2 ? FormKey::Parse(f[0], f[1]) : std::nullopt;
-				if (auto* ref = key ? key->Resolve<RE::TESObjectREFR>() : nullptr; ref && ref->Is3DLoaded()) {
-					ApplyTransform(ref, t);
-					std::scoped_lock lock(g_lock);
-					g_pendingMoves.erase(text);
-				}
-			}
+
 		}
 	}
 
-	void ResetMotion() { moving.clear(); motionPlace.clear(); nextDiscovery = {}; }
+	void ResetMotion() { moving.clear(); motionPlace.clear(); nextDiscovery = {}; motionCell=0; motionStableSince={}; }
 
 	void Install()
 	{
@@ -758,7 +784,7 @@ namespace TS::ItemSync
 		holder->AddEventSink<RE::TESContainerChangedEvent>(EventSink::Get());
 		holder->AddEventSink<RE::TESGrabReleaseEvent>(EventSink::Get());
 		holder->AddEventSink<RE::TESActivateEvent>(EventSink::Get());
-		SKSE::log::info("Item sync installed");
+		SKSE::log::info("[V5] Item sync installed: explicit grabs only, native correction guard and stable-cell gate");
 	}
 
 	void OnGameReady()
@@ -773,7 +799,7 @@ namespace TS::ItemSync
 	void Tick()
 	{
 		MotionTick();
-		if (!State::inGame || !Settings::Get().syncItems) {
+		if (!SafePhysics() || !Settings::Get().syncItems) {
 			return;
 		}
 		static std::chrono::steady_clock::time_point last{};
@@ -786,9 +812,7 @@ namespace TS::ItemSync
 
 		static int counter = 0;
 		++counter;
-		if (Settings::Get().syncMovedObjects && counter % 2 == 0) {
-			ScanPhysics();  // once a second
-		}
+        // Passive physics discovery disabled: do not fight STR/Havok or move collision statics.
 		// Pending work only needs checking every couple of seconds.
 		if (counter % 4 == 0) {
 			ProcessPending();
@@ -947,6 +971,7 @@ namespace TS::ItemSync
 		g_taken.clear();
 		g_pendingDrops.clear();
 		g_pendingMoves.clear();
+        g_deferredTake.clear();
 		g_settling.clear();
 	}
 }

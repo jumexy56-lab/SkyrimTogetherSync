@@ -56,7 +56,9 @@ namespace TS::PartyJournalRules
         Stages missing;
         for (auto n:peer.history)
             if (!std::binary_search(local.history.begin(),local.history.end(),n)) missing.push_back(n);
-        if (missing.size()==1 && missing.front()==peer.stage && missing.front()>local.stage)
+        if (missing.size()==1 && missing.front()==peer.stage && missing.front()>local.stage &&
+            StrictHistory(local.history,local.stage) && StrictHistory(peer.history,peer.stage) &&
+            std::equal(local.history.begin(),local.history.end(),peer.history.begin()))
             return {Action::advance,missing.front(),1};
         if (!replay || (!local.oneShot && !singleRepeatable) || missing.empty() || missing.size()>12 ||
             !StrictHistory(local.history,local.stage) || !StrictHistory(peer.history,peer.stage) ||

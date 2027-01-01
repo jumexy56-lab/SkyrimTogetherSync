@@ -41,7 +41,7 @@ Motion& Track(RE::TESObjectREFR* ref)
 
 void GrabMotion(RE::TESObjectREFR* ref, bool held)
 {
-	if (!EnabledMotion() || !ref || !IsMovableObject(ref) || ref->HasQuestObject()) return;
+	if (!EnabledMotion() || !Net::IsConnected() || !ref || !IsMovableObject(ref)) return;
 	auto& m = Track(ref);
 	m.held = held;
     if (held) { m.received={}; m.lastRender={}; }
@@ -68,7 +68,7 @@ void ReceiveMotion(Net::Incoming&& msg)
 	if (!State::inGame || !msg.sender || msg.payload.size() > 4096) return;
 	SKSE::GetTaskInterface()->AddTask([in = std::move(msg), generation = Beta::epoch.load()] {
 		auto self = Net::Connection();
-		if (!EnabledMotion() || generation != Beta::epoch || !self || self == in.sender || motionPlace.empty() || motionPlace != OurPlace()) return;
+		if (!SafePhysics() || !EnabledMotion() || generation != Beta::epoch || !self || self == in.sender || motionPlace.empty() || motionPlace != OurPlace()) return;
 		std::string_view packet = in.payload;
 		const auto end = packet.find('\n');
 		std::uint64_t seq{};
@@ -79,7 +79,7 @@ void ReceiveMotion(Net::Incoming&& msg)
 			auto f = SplitFields(packet.substr(0, size));
 			packet.remove_prefix(size == packet.npos ? packet.size() : size+1);
 			unsigned priority{};
-			if (f.size()!=9 || !BetaRules::Read(f[0], priority) || priority<1 || priority>3) continue;
+			if (f.size()!=9 || !BetaRules::Read(f[0], priority) || priority<2 || priority>3) continue;
 			auto t = ParseTransform(f,3);
 			if (!t) continue;
 			RE::TESObjectREFR* ref = nullptr;
@@ -88,7 +88,7 @@ void ReceiveMotion(Net::Incoming&& msg)
 				std::scoped_lock lock(g_lock);
 				if (id && g_items.contains(*id)) ref = RE::TESForm::LookupByID<RE::TESObjectREFR>(g_items.at(*id).localRef);
 			} else if (auto key=FormKey::Parse(f[1],f[2])) ref = key->Resolve<RE::TESObjectREFR>();
-			if (!Eligible(ref) || !(ref->GetPosition().GetDistance(t->pos)<1200)) continue;
+			if (!Eligible(ref) || !SafeTransform(ref,*t)) continue;
 			auto& m = Track(ref);
 			auto now = MotionClock::now();
 			if (m.owner == in.sender && seq <= m.seq) continue;
@@ -110,21 +110,21 @@ void MotionTick()
 {
 	auto now=MotionClock::now();
 	if (now<nextMotion) return;
-	nextMotion=now+(Settings::Get().smoothObjectMotion?16ms:33ms);
-	if (!EnabledMotion() || !Net::IsConnected()) { moving.clear(); return; }
+	nextMotion=now+65ms;
+	if (!EnabledMotion() || !SafePhysics()) { moving.clear(); motionPlace.clear(); return; }
 	auto place=OurPlace();
 	if (place!=motionPlace) { moving.clear(); motionPlace=place; nextDiscovery={}; }
 	auto* player=RE::PlayerCharacter::GetSingleton();
 	auto* tes=RE::TES::GetSingleton();
 	if (!player || !tes || place.empty()) return;
-	if (now>=nextDiscovery) {
-		nextDiscovery=now+400ms;
-		std::erase_if(moving, [](const auto& pair){auto r=pair.second.handle.get(); return !Eligible(r.get());});
-		tes->ForEachReferenceInRange(player, 1450.f, [](RE::TESObjectREFR* r){
-			if (moving.size()<192 && Eligible(r)) Track(r);
-			return RE::BSContainer::ForEachResult::kContinue;
-		});
-	}
+    if (now>=nextDiscovery) {
+        nextDiscovery=now+400ms;
+        std::erase_if(moving,[&](const auto& pair){
+            const auto& m=pair.second;
+            auto r=m.handle.get();
+            return !Eligible(r.get()) || (!m.held && m.released<now && m.expires<now);
+        });
+    }
 	const auto self=Net::Connection();
 	std::string packet=std::to_string(++motionSerial);
 	std::vector<Motion*> sent;
@@ -139,8 +139,8 @@ void MotionTick()
             // Limit native corrections per tick and keep the normal network
             // rate limits and ownership leases unchanged.
             if (Settings::Get().smoothObjectMotion) {
-                if (applied<4 && m.received!=MotionClock::time_point{} &&
-                    now-m.received<300ms && now-m.lastRender>=16ms && Eligible(r.get())) {
+                if (applied<2 && m.received!=MotionClock::time_point{} &&
+                    now-m.received<300ms && now-m.lastRender>=65ms && Eligible(r.get())) {
                     const float elapsed=std::chrono::duration<float,std::milli>(now-m.received).count();
                     const auto alpha=MotionRules::Alpha(elapsed);
                     Transform goal=m.target;
@@ -158,7 +158,7 @@ void MotionTick()
                     m.lastRender=now;
                     if (alpha>=1.f) m.received={};
                 }
-            } else if (applied<6 && now-m.received < 220ms && now-m.sent >= 65ms && Eligible(r.get())) {
+            } else if (applied<2 && now-m.received < 220ms && now-m.sent >= 65ms && Eligible(r.get())) {
                 auto goal=m.target;
                 if (now-m.received < 90ms) goal.pos=t.pos+(goal.pos-t.pos)*0.65f;
                 ApplyTransform(r.get(),goal);
@@ -177,10 +177,7 @@ void MotionTick()
 		if (!changed && !m.held) continue;
 		if (now-m.sent<std::chrono::milliseconds(BetaRules::Interval(m.held,speed))) continue;
 		const unsigned priority=m.held?3u:m.released>now?2u:1u;
-		if (priority==1) {
-			auto peerDistance=NameTags::NearestPeerDistance(place,t.pos);
-			if (peerDistance && *peerDistance<player->GetPosition().GetDistance(t.pos)) { m.previous=t; m.sampled=now; continue; }
-		}
+		if (priority==1) continue;
 		std::string key;
 		{
 			std::scoped_lock lock(g_lock);

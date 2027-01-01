@@ -562,7 +562,7 @@ namespace PartyJournal { void RequestReport(); }
 		holder->AddEventSink<RE::TESQuestStageEvent>(EventSink::Get());
 		holder->AddEventSink<RE::TESQuestStartStopEvent>(EventSink::Get());
 		Journal::Install();
-		SKSE::log::info("Quest sync installed");
+		SKSE::log::info("[V5] Quest sync installed: native markers only, reviewed journal reconciliation");
 	}
 
 	void SendHello()
