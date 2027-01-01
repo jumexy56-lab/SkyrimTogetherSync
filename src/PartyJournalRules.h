@@ -29,8 +29,9 @@ namespace TS::PartyJournalRules
         std::uint16_t stage{};
         Stages history;
     };
-    // A repeatable quest may only advance one stage when both running instances
-    // have the same complete portable alias fingerprint. Never start or replay it.
+    // A non-RunOnce quest may replay only when both running instances have
+    // the same complete portable alias fingerprint and explicit replay is on.
+    // A fresh deterministic initial start is distinct from restarting a quest.
     // Experimental multi-stage catch-up uses the observed set of reached stages
     // as a strictly forward prefix. Sorted history is NOT proof of chronology;
     // enable replay only for test saves, or explicitly reviewed quests.
@@ -38,15 +39,16 @@ namespace TS::PartyJournalRules
     {
         if (local.terminal || !local.idle || peer.failed ||
             (!peer.running && !peer.terminal)) return {};
-        if (!local.oneShot && !singleRepeatable) return {};
         if (!local.running) {
-            if (!local.oneShot || !local.fresh || !local.safeStart || !peer.running || peer.terminal ||
+            if (!local.oneShot && !replay) return {};
+            if (!local.fresh || !local.safeStart || !peer.running || peer.terminal ||
                 local.stage || !local.history.empty()) return {Action::conflict};
             if (!StrictHistory(peer.history,peer.stage)) return {Action::conflict};
-            if (peer.history.size()<=1 || (replay && peer.history.size()<=12))
+            if (peer.history.size()<=1 || (replay && local.oneShot && peer.history.size()<=12))
                 return {Action::start};
             return {Action::conflict};
         }
+        if (!local.oneShot && !singleRepeatable) return {};
         if (!local.sameInstance || !local.sameAliases) return {Action::conflict};
         if (local.history==peer.history) return {};
         if (!Extends(local.history,peer.history))
@@ -56,7 +58,7 @@ namespace TS::PartyJournalRules
             if (!std::binary_search(local.history.begin(),local.history.end(),n)) missing.push_back(n);
         if (missing.size()==1 && missing.front()==peer.stage && missing.front()>local.stage)
             return {Action::advance,missing.front(),1};
-        if (!replay || !local.oneShot || missing.empty() || missing.size()>12 ||
+        if (!replay || (!local.oneShot && !singleRepeatable) || missing.empty() || missing.size()>12 ||
             !StrictHistory(local.history,local.stage) || !StrictHistory(peer.history,peer.stage) ||
             local.history.size()>peer.history.size() ||
             !std::equal(local.history.begin(),local.history.end(),peer.history.begin()) ||
@@ -64,6 +66,13 @@ namespace TS::PartyJournalRules
             return {Action::conflict};
         return {Action::advance,missing.front(),static_cast<unsigned>(missing.size())};
     }
+    // A completed objective cannot be reopened by a stale peer. Completing
+    // presentation, unlike advancing a stage, never executes stage fragments.
+    inline bool CanCompleteGoal(unsigned here, unsigned peer, bool identityKnown, bool present)
+    {
+        return here==1 && peer==3 && identityKnown && present;
+    }
+
     inline Action Plan(const Local& local,const Peer& peer)
     {
         // Original non-experimental API and its tests.
