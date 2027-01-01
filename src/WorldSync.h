@@ -5,6 +5,8 @@ namespace TS::WorldSync
 {
 	// Call once after kDataLoaded.
 	void Install();
+    // Drain network work on the frame owner, never from cell-loading callbacks.
+    void Tick();
 
 	// Records what we already know so only new discoveries are sent. Game thread only.
 	void OnGameReady();

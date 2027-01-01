@@ -1,4 +1,6 @@
 #include "Beta.h"
+#include "QuestInbox.h"
+#include "SafeFrame.h"
 #include "Notify.h"
 #include "Papyrus.h"
 #include <RE/B/BGSMovableStatic.h>
@@ -17,7 +19,8 @@ namespace TS::Beta
 	{
 		using Clock = std::chrono::steady_clock;
 		constexpr char channel[] = "togethersync.beta.v1";
-		std::uint64_t connection{}, serial{};
+		std::uint64_t connection{};
+        std::atomic_uint64_t serial{};
 		Clock::time_point nextScan{}, nextHello{}, nextPulse{};
 		std::map<std::uint64_t, Clock::time_point> peers;
 		std::uint64_t source{};
@@ -30,10 +33,12 @@ namespace TS::Beta
 			Clock::time_point since{};
 		};
 		std::map<RE::FormID, Watch> watch;
-		bool replaying{};
+		std::atomic_bool replaying{};
 		std::size_t cursor{};
 		Clock::time_point nextLine{};
 		std::set<std::string> captions;
+        QuestInboxRules::Inbox<Net::Incoming> inbox;
+        QuestInboxRules::StableCell stableCell;
 
 		std::string Key(RE::TESForm* form)
 		{
@@ -148,8 +153,11 @@ namespace TS::Beta
 		void Receive(Net::Incoming&& msg)
 		{
 			if (!State::inGame || !msg.sender || msg.payload.size() > 1024) return;
-			SKSE::GetTaskInterface()->AddTask([m = std::move(msg), generation = epoch.load()] {
-				if (!State::inGame || generation != epoch || !connection || connection != Net::Connection() || m.sender == connection) return;
+			inbox.Push(std::move(msg),epoch.load(),Clock::now());
+        }
+        void ApplyMessage(const Net::Incoming& m)
+        {
+                if (!connection || connection!=Net::Connection() || m.sender==connection) return;
 				auto& cfg = Settings::Get();
 				auto f = SplitFields(m.payload);
 				std::uint64_t seq{};
@@ -162,7 +170,8 @@ namespace TS::Beta
 					seen[m.sender]=seq;
 					return;
 				}
-				auto k = FormKey::Parse(f[2], f[3]);
+				if (f[0]=="NPC" && !cfg.recovery) return;
+                auto k = FormKey::Parse(f[2], f[3]);
 				auto* ref = k ? k->Resolve<RE::TESObjectREFR>() : nullptr;
 				if (!Nearby(ref, 2200)) return;
 				seen[m.sender] = seq;
@@ -201,8 +210,7 @@ namespace TS::Beta
 					(furnitureReport && !sameSeat))) SKSE::log::info("NPC {} differs: peer {}, local dead={} combat={} furniture={}", k->ToString(), f[4], dead, actor->IsInCombat(), seatKey);
                 // STR owns NPC position/animation. Do not teleport an actor's
                 // root while Havok or the native network driver owns it.
-			});
-		}
+        }
 
 		void Scan()
 		{
@@ -269,6 +277,8 @@ namespace TS::Beta
 	void Reset()
 	{
 		++epoch;
+        inbox.Clear();
+        stableCell={};
 		connection = 0;
 		seen.clear();
 		peers.clear();
@@ -301,8 +311,17 @@ namespace TS::Beta
 			nextPulse = now + 3s;
 			Net::Broadcast(channel,std::format("BUILD|{}|0.13-beta.2|{}",++serial,IsSource()));
 		}
-		if (now >= nextScan) {
-			auto selected=connection;
+		const auto worldSafe=WorldFrameSafe();
+        auto* p=RE::PlayerCharacter::GetSingleton();
+        const bool safe=stableCell.Ready(worldSafe,worldSafe?p->GetParentCell()->GetFormID():0,now);
+        const bool dialogue=RE::UI::GetSingleton() && RE::UI::GetSingleton()->IsMenuOpen("Dialogue Menu");
+        for (auto& e:inbox.Take(24)) {
+            if (e.epoch==epoch && now-e.received<5s &&
+                (safe || e.value.payload.starts_with("BUILD|") ||
+                 (e.value.payload.starts_with("LINE|") && dialogue))) ApplyMessage(e.value);
+        }
+        if (safe && now >= nextScan) {
+            auto selected=connection;
 			std::erase_if(peers,[&](const auto& peer){ return now-peer.second>10s; });
 			for (auto& [peer,last] : peers) {
 				auto* proxy=RE::TESForm::LookupByID<RE::Actor>(Net::ResolveProxy(peer));
@@ -320,17 +339,17 @@ namespace TS::Beta
 			nextHello = now + 90s;
 		}
 		QuestSync::Tick();
-		if (now >= nextBreakables && IsSource() && Settings::Get().destruction) {
+		if (safe && now >= nextBreakables && IsSource() && Settings::Get().destruction) {
 			nextBreakables = now + 10s;
 			ShareBroken();
 		}
-		if (now >= nextLine && IsSource() && Settings::Get().dialogue) {
+		if ((safe || dialogue) && now >= nextLine && IsSource() && Settings::Get().dialogue) {
 			nextLine = now + 500ms;
 			ShareLines();
 		}
-		if (now >= nextScan) {
+		if (safe && now >= nextScan) {
 			nextScan = now + 2s;
-			Scan();
+            if (Settings::Get().recovery) Scan();
 		}
 	}
 }

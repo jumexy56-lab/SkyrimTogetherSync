@@ -41,7 +41,8 @@ namespace TS
 		QuestSync::JournalTick();
 		WordSync::Tick();
 		HouseSync::Tick();
-		ItemSync::Tick();
+		WorldSync::Tick();
+        ItemSync::Tick();
 	}
 }
 

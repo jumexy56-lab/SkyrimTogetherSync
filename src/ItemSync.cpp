@@ -2,6 +2,8 @@
 #include "Beta.h"
 #include "BetaRules.h"
 #include "MotionRules.h"
+#include "QuestInbox.h"
+#include "SafeFrame.h"
 
 #include "FormKey.h"
 #include "ItemCodec.h"
@@ -77,6 +79,8 @@ namespace TS::ItemSync
 		};
 
 		std::mutex g_lock;
+        QuestInboxRules::Inbox<Net::Incoming> itemInbox;
+        std::atomic_bool snapshotRequested{};
 		std::map<std::uint64_t, SharedItem> g_items;      // network ID -> item
 		std::map<RE::FormID, std::uint64_t> g_byRef;      // local copy -> network ID
 		std::set<std::string>               g_taken;      // placed items picked up (FormKeys)
@@ -98,7 +102,9 @@ namespace TS::ItemSync
 
 		std::uint64_t NewID()
 		{
-			static std::mt19937_64 rng{ std::random_device{}() ^
+			static std::mutex rngMutex;
+            std::scoped_lock rngGuard(rngMutex);
+            static std::mt19937_64 rng{ std::random_device{}() ^
 										static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) };
 			std::uint64_t id = 0;
 			while (id == 0) {
@@ -183,12 +189,7 @@ namespace TS::ItemSync
         bool SafePhysics()
         {
             auto* p=RE::PlayerCharacter::GetSingleton();
-            auto* ui=RE::UI::GetSingleton();
-            if (!State::inGame || !Net::IsConnected() || !p || !p->Is3DLoaded() ||
-                !p->GetParentCell() || !ui || ui->GameIsPaused() ||
-                ui->IsMenuOpen("Loading Menu") || ui->IsMenuOpen("Main Menu") ||
-                ui->IsMenuOpen("Fader Menu") || ui->IsMenuOpen("MapMenu") ||
-                ui->IsMenuOpen("Journal Menu") || ui->IsMenuOpen("Dialogue Menu")) {
+            if (!State::inGame || !Net::IsConnected() || !WorldFrameSafe()) {
                 motionCell=0; motionStableSince={}; return false;
             }
             const auto now=std::chrono::steady_clock::now();
@@ -369,12 +370,14 @@ namespace TS::ItemSync
 			}
 		}
 
-		void OnMessage(Net::Incoming&& a_in)
-		{
-			SKSE::GetTaskInterface()->AddTask([in = std::move(a_in), generation = Beta::epoch.load()]() {
-				if (!State::inGame || generation != Beta::epoch || !Net::IsConnected() || !Settings::Get().syncItems) {
-					return;
-				}
+		void OnMessage(Net::Incoming&& in)
+        {
+            if (!State::inGame || !in.sender || in.payload.size()>32768) return;
+            itemInbox.Push(std::move(in),Beta::epoch.load(),QuestInboxRules::Clock::now());
+        }
+
+        void ApplyItemMessage(const Net::Incoming& in)
+        {
 				const std::string_view payload = in.payload;
 				if (payload == "HELLO") {
 					BroadcastSnapshot();
@@ -417,8 +420,19 @@ namespace TS::ItemSync
 						HandleMoveID(*id, *t);
 					}
 				}
-			});
-		}
+        }
+
+        void DrainItemInbox()
+        {
+            const auto self=Net::Connection();
+            const auto now=QuestInboxRules::Clock::now();
+            for (auto& e:itemInbox.Take(12)) {
+                if (e.epoch!=Beta::epoch || !self || self==e.value.sender) continue;
+                const bool move=e.value.payload.starts_with("MOVE");
+                if (move && now-e.received>std::chrono::seconds(1)) continue;
+                ApplyItemMessage(e.value);
+            }
+        }
 
 		// ---- local events ----
 
@@ -582,8 +596,12 @@ namespace TS::ItemSync
 					SKSE::log::info("Not sharing drop of {}: can't be described", FormName(base));
 					return;
 				}
-				const auto id = NewID();
-				Settling   s;
+				{
+                    std::scoped_lock lock(g_lock);
+                    if (g_byRef.contains(ref->GetFormID())) return;
+                }
+                const auto id = NewID();
+                Settling   s;
 				s.ref = a_handle;
 				s.id = id;
 				s.isDrop = true;
@@ -774,7 +792,7 @@ namespace TS::ItemSync
 		}
 	}
 
-	void ResetMotion() { moving.clear(); motionPlace.clear(); nextDiscovery = {}; motionCell=0; motionStableSince={}; }
+	void ResetMotion() { itemInbox.Clear(); motionInbox.Clear(); grabInbox.Clear(); snapshotRequested=false; moving.clear(); motionPlace.clear(); nextDiscovery = {}; motionCell=0; motionStableSince={}; }
 
 	void Install()
 	{
@@ -784,7 +802,7 @@ namespace TS::ItemSync
 		holder->AddEventSink<RE::TESContainerChangedEvent>(EventSink::Get());
 		holder->AddEventSink<RE::TESGrabReleaseEvent>(EventSink::Get());
 		holder->AddEventSink<RE::TESActivateEvent>(EventSink::Get());
-		SKSE::log::info("[V5] Item sync installed: explicit grabs only, native correction guard and stable-cell gate");
+		SKSE::log::info("[V5.1] Item sync: frame-owned motion, queued network changes, menu guard");
 	}
 
 	void OnGameReady()
@@ -796,12 +814,17 @@ namespace TS::ItemSync
 		g_settling.clear();
 	}
 
-	void Tick()
-	{
-		MotionTick();
+	static void BroadcastSnapshotNow();
+    void BroadcastSnapshot() { snapshotRequested.store(true); }
+
+    void Tick()
+    {
+        MotionTick();
 		if (!SafePhysics() || !Settings::Get().syncItems) {
 			return;
 		}
+        DrainItemInbox();
+        if (snapshotRequested.exchange(false)) BroadcastSnapshotNow();
 		static std::chrono::steady_clock::time_point last{};
 		const auto                                   now = std::chrono::steady_clock::now();
 		if (now - last < kTickInterval) {
@@ -826,7 +849,7 @@ namespace TS::ItemSync
 		}
 	}
 
-	void BroadcastSnapshot()
+	static void BroadcastSnapshotNow()
 	{
 		if (!State::inGame || !Settings::Get().syncItems || !Settings::Get().catchUpOnJoin) {
 			return;

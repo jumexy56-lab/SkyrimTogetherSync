@@ -1,4 +1,7 @@
 #include "WorldSync.h"
+#include "Beta.h"
+#include "QuestInbox.h"
+#include "SafeFrame.h"
 
 #include "FormKey.h"
 #include "Net.h"
@@ -22,9 +25,14 @@ namespace TS::WorldSync
 
 		std::mutex           g_lock;
 		std::set<RE::FormID> g_markerEcho;  // markers we added from a remote message
-		std::set<RE::FormID> g_lockEcho;    // refs we unlocked from a remote message
+		std::map<RE::FormID, QuestInboxRules::Clock::time_point> g_lockEcho;    // refs we unlocked from a remote message
 		std::set<std::string> g_pendingUnlocks;  // FormKeys of refs not loaded yet
-		std::map<RE::FormID, std::uint16_t> g_knownEffects;  // ingredient -> effect bits we know
+		QuestInboxRules::Inbox<Net::Incoming> inbox;
+        QuestInboxRules::StableCell stableCell;
+        std::atomic_bool snapshotRequested{}, alchemyRequested{};
+        std::uint64_t activeEpoch{};
+        QuestInboxRules::Clock::time_point nextUnlock{};
+        std::map<RE::FormID, std::uint16_t> g_knownEffects;  // ingredient -> effect bits we know
 
 		RE::MapMarkerData* GetMarkerData(RE::TESObjectREFR* a_ref)
 		{
@@ -88,21 +96,24 @@ namespace TS::WorldSync
 		bool TryUnlock(const FormKey& a_key)
 		{
 			auto* ref = a_key.Resolve<RE::TESObjectREFR>();
-			if (!ref) {
-				return false;  // its cell isn't loaded; retried when cells load
-			}
+			auto* player=RE::PlayerCharacter::GetSingleton();
+            if (!ref || !player || !ref->Is3DLoaded() || ref->IsDeleted() || ref->IsDisabled() ||
+                ref->GetParentCell()!=player->GetParentCell()) return false;
+            auto* base=ref->GetBaseObject();
+            if (!base || (!base->As<RE::TESObjectDOOR>() && !base->As<RE::TESObjectCONT>())) return true;
 			if (ref->IsLocked()) {
 				{
 					std::scoped_lock lock(g_lock);
-					g_lockEcho.insert(ref->GetFormID());
+                    const auto now=QuestInboxRules::Clock::now();
+                    if (auto it=g_lockEcho.find(ref->GetFormID()); it!=g_lockEcho.end() && now-it->second<std::chrono::seconds(5)) return true;
+                    g_lockEcho[ref->GetFormID()]=now;
 				}
 				// Lock(abLock = false, abAsOwner = false)
 				if (!Papyrus::CallRefMethod(ref, "Lock", false, false)) {
-					if (auto* lockData = ref->GetLock()) {
-						lockData->SetLocked(false);
-						ref->AddLockChange();
-					}
-				}
+                    std::scoped_lock lock(g_lock);
+                    g_lockEcho.erase(ref->GetFormID());
+                    return false;
+                }
 				SKSE::log::info("Unlocked {} ({})", a_key.ToString(), FormName(ref->GetBaseObject()));
 			}
 			return true;
@@ -115,12 +126,15 @@ namespace TS::WorldSync
 				std::scoped_lock lock(g_lock);
 				pending.assign(g_pendingUnlocks.begin(), g_pendingUnlocks.end());
 			}
-			for (const auto& text : pending) {
+			unsigned applied=0;
+            for (const auto& text : pending) {
+                if (applied>=4) break;
 				const auto fields = SplitFields(text);
 				const auto key = fields.size() >= 2 ? FormKey::Parse(fields[0], fields[1]) : std::nullopt;
 				if (!key || TryUnlock(*key)) {
 					std::scoped_lock lock(g_lock);
 					g_pendingUnlocks.erase(text);
+                    ++applied;
 				}
 			}
 		}
@@ -173,14 +187,7 @@ namespace TS::WorldSync
 			}
 		}
 
-		void QueueAlchemyScan()
-		{
-			SKSE::GetTaskInterface()->AddTask([]() {
-				if (State::inGame && Settings::Get().syncAlchemy) {
-					ScanAlchemy(true);
-				}
-			});
-		}
+        void QueueAlchemyScan() { alchemyRequested.store(true); }
 
 		// ---- incoming ----
 
@@ -216,12 +223,13 @@ namespace TS::WorldSync
 			}
 		}
 
-		void OnMessage(Net::Incoming&& a_in)
-		{
-			SKSE::GetTaskInterface()->AddTask([in = std::move(a_in)]() {
-				if (!State::inGame) {
-					return;
-				}
+		void OnMessage(Net::Incoming&& in)
+        {
+            if (!State::inGame || !in.sender || in.payload.size()>32768) return;
+            inbox.Push(std::move(in),Beta::epoch.load(),QuestInboxRules::Clock::now());
+        }
+        void ApplyMessage(const Net::Incoming& in)
+        {
 				const auto& settings = Settings::Get();
 				const std::string_view payload = in.payload;
 				if (payload == "HELLO") {
@@ -246,10 +254,8 @@ namespace TS::WorldSync
 						Notify(std::format("{} discovered {} (added to your map)", DisplayName(in.senderName), MarkerName(GetMarkerData(ref))));
 					}
 				} else if (fields[0] == "LOCK" && settings.syncLocks) {
-					if (!TryUnlock(*key)) {
-						std::scoped_lock lock(g_lock);
-						g_pendingUnlocks.insert(key->ToString());
-					}
+					std::scoped_lock lock(g_lock);
+                    if (g_pendingUnlocks.size()<2048) g_pendingUnlocks.insert(key->ToString());
 				} else if (fields[0] == "ALCH" && settings.syncAlchemy && fields.size() >= 4) {
 					std::uint16_t flags{};
 					if (std::from_chars(fields[3].data(), fields[3].data() + fields[3].size(), flags).ec != std::errc{}) {
@@ -260,8 +266,7 @@ namespace TS::WorldSync
 						Notify(std::format("{} discovered an effect of {}", DisplayName(in.senderName), FormName(ingredient)));
 					}
 				}
-			});
-		}
+        }
 
 		// ---- local events ----
 
@@ -318,9 +323,11 @@ namespace TS::WorldSync
 				}
 				{
 					std::scoped_lock lock(g_lock);
-					if (g_lockEcho.erase(ref->GetFormID()) > 0) {
-						return RE::BSEventNotifyControl::kContinue;
-					}
+					const auto now=QuestInboxRules::Clock::now();
+                    if (auto it=g_lockEcho.find(ref->GetFormID()); it!=g_lockEcho.end() && now-it->second<std::chrono::seconds(5))
+                        return RE::BSEventNotifyControl::kContinue;
+                    // Suppress repeated events for the same already-unlocked object.
+                    g_lockEcho[ref->GetFormID()]=now;
 				}
 				if (auto key = FormKey::From(ref)) {
 					if (Net::Broadcast(kChannel, std::format("LOCK|{}", key->ToString()))) {
@@ -332,9 +339,7 @@ namespace TS::WorldSync
 
 			RE::BSEventNotifyControl ProcessEvent(const RE::TESCellFullyLoadedEvent*, RE::BSTEventSource<RE::TESCellFullyLoadedEvent>*) override
 			{
-				if (State::inGame && Settings::Get().syncLocks) {
-					RetryPendingUnlocks();
-				}
+				// Cell loading may be on another thread. Tick retries after stabilization.
 				return RE::BSEventNotifyControl::kContinue;
 			}
 
@@ -388,11 +393,17 @@ namespace TS::WorldSync
 		if (auto* ui = RE::UI::GetSingleton()) {
 			ui->AddEventSink<RE::MenuOpenCloseEvent>(sink);
 		}
-		SKSE::log::info("World sync installed (map markers, locks, alchemy)");
+		SKSE::log::info("[V5.1] World sync: frame queue, stabilized cell, lock echo suppression");
 	}
 
 	void OnGameReady()
-	{
+    {
+        inbox.Clear();
+        stableCell={};
+        activeEpoch=Beta::epoch.load();
+        snapshotRequested=false;
+        alchemyRequested=false;
+        nextUnlock={};
 		{
 			std::scoped_lock lock(g_lock);
 			g_knownEffects.clear();
@@ -411,8 +422,10 @@ namespace TS::WorldSync
 		}
 	}
 
-	void BroadcastSnapshot()
-	{
+	void BroadcastSnapshot() { snapshotRequested.store(true); }
+
+    static void BroadcastSnapshotNow()
+    {
 		const auto& settings = Settings::Get();
 		if (!State::inGame || !settings.catchUpOnJoin || !(settings.syncMapMarkers || settings.syncAlchemy)) {
 			return;
@@ -463,4 +476,34 @@ namespace TS::WorldSync
 		}
 		SKSE::log::info("Sent world snapshot");
 	}
+
+    void Tick()
+    {
+        const auto generation=Beta::epoch.load();
+        if (activeEpoch!=generation) {
+            activeEpoch=generation;
+            stableCell={};
+            std::scoped_lock lock(g_lock);
+            g_pendingUnlocks.clear();
+            g_lockEcho.clear();
+        }
+        auto* p=RE::PlayerCharacter::GetSingleton();
+        const auto now=QuestInboxRules::Clock::now();
+        const bool safe=State::inGame && Net::IsConnected() && WorldFrameSafe();
+        if (!stableCell.Ready(safe,safe?p->GetParentCell()->GetFormID():0,now)) return;
+        const auto self=Net::Connection();
+        for (auto& e:inbox.Take(8)) {
+            if (e.epoch==generation && self && self!=e.value.sender) ApplyMessage(e.value);
+        }
+        if (snapshotRequested.exchange(false)) BroadcastSnapshotNow();
+        if (alchemyRequested.exchange(false) && Settings::Get().syncAlchemy) ScanAlchemy(true);
+        if (now>=nextUnlock) {
+            nextUnlock=now+std::chrono::milliseconds(500);
+            {
+                std::scoped_lock lock(g_lock);
+                std::erase_if(g_lockEcho,[&](const auto& e){return now-e.second>=std::chrono::seconds(5);});
+            }
+            if (Settings::Get().syncLocks) RetryPendingUnlocks();
+        }
+    }
 }

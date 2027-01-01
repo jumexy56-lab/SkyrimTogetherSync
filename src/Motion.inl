@@ -13,6 +13,9 @@ std::map<RE::FormID, Motion> moving;
 std::string motionPlace;
 MotionClock::time_point nextMotion{}, nextDiscovery{};
 std::uint64_t motionSerial{};
+QuestInboxRules::Inbox<Net::Incoming> motionInbox;
+struct GrabEvent { RE::ObjectRefHandle handle; bool held; };
+QuestInboxRules::Inbox<GrabEvent> grabInbox;
 
 bool EnabledMotion()
 {
@@ -39,7 +42,7 @@ Motion& Track(RE::TESObjectREFR* ref)
 	return m;
 }
 
-void GrabMotion(RE::TESObjectREFR* ref, bool held)
+void ApplyGrabMotion(RE::TESObjectREFR* ref, bool held)
 {
 	if (!EnabledMotion() || !Net::IsConnected() || !ref || !IsMovableObject(ref)) return;
 	auto& m = Track(ref);
@@ -47,6 +50,12 @@ void GrabMotion(RE::TESObjectREFR* ref, bool held)
     if (held) { m.received={}; m.lastRender={}; }
 	m.released = MotionClock::now() + 1800ms;
 	m.sent = {};
+}
+
+void GrabMotion(RE::TESObjectREFR* ref, bool held)
+{
+    if (!State::inGame || !Net::IsConnected() || !ref) return;
+    grabInbox.Push({ref->CreateRefHandle(), held},Beta::epoch.load(),MotionClock::now());
 }
 
 void Settle(RE::TESObjectREFR* ref, const Transform& finalPose)
@@ -66,9 +75,14 @@ void Settle(RE::TESObjectREFR* ref, const Transform& finalPose)
 void ReceiveMotion(Net::Incoming&& msg)
 {
 	if (!State::inGame || !msg.sender || msg.payload.size() > 4096) return;
-	SKSE::GetTaskInterface()->AddTask([in = std::move(msg), generation = Beta::epoch.load()] {
+	motionInbox.Push(std::move(msg),Beta::epoch.load(),MotionClock::now());
+}
+
+void ApplyMotionPacket(const Net::Incoming& in)
+{
+    
 		auto self = Net::Connection();
-		if (!SafePhysics() || !EnabledMotion() || generation != Beta::epoch || !self || self == in.sender || motionPlace.empty() || motionPlace != OurPlace()) return;
+		if (!SafePhysics() || !EnabledMotion() || !self || self == in.sender || motionPlace.empty() || motionPlace != OurPlace()) return;
 		std::string_view packet = in.payload;
 		const auto end = packet.find('\n');
 		std::uint64_t seq{};
@@ -103,7 +117,6 @@ void ReceiveMotion(Net::Incoming&& msg)
 			m.received=now;
 			m.expires=now+550ms;
 		}
-	});
 }
 
 void MotionTick()
@@ -111,12 +124,24 @@ void MotionTick()
 	auto now=MotionClock::now();
 	if (now<nextMotion) return;
 	nextMotion=now+65ms;
-	if (!EnabledMotion() || !SafePhysics()) { moving.clear(); motionPlace.clear(); return; }
+	if (!EnabledMotion() || !SafePhysics()) {
+        motionInbox.Clear();
+        // Keep local grab events until the same stable cell is ready, but never
+        // replay stale network poses after a menu or loading screen.
+        moving.clear(); motionPlace.clear(); return;
+    }
 	auto place=OurPlace();
 	if (place!=motionPlace) { moving.clear(); motionPlace=place; nextDiscovery={}; }
 	auto* player=RE::PlayerCharacter::GetSingleton();
 	auto* tes=RE::TES::GetSingleton();
 	if (!player || !tes || place.empty()) return;
+    for (auto& e:grabInbox.Take(32)) {
+        if (e.epoch!=Beta::epoch || now-e.received>1500ms) continue;
+        if (auto r=e.value.handle.get(); Eligible(r.get())) ApplyGrabMotion(r.get(),e.value.held);
+    }
+    for (auto& e:motionInbox.Take(24)) {
+        if (e.epoch==Beta::epoch && now-e.received<350ms) ApplyMotionPacket(e.value);
+    }
     if (now>=nextDiscovery) {
         nextDiscovery=now+400ms;
         std::erase_if(moving,[&](const auto& pair){
