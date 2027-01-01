@@ -130,7 +130,7 @@ namespace PartyJournal
         return out.empty() || out.size()>1800 ? "-" : out;
     }
 
-    struct Goal { unsigned state{}; std::string targets; };
+    struct Goal { unsigned state{}; std::string targets, registered; };
     struct Row {
         FormKey key;
         unsigned instance{}, stage{}, flags{};
@@ -184,7 +184,7 @@ namespace PartyJournal
         std::string goals;
         for (const auto& [index,g]:r.goals) {
             if (!goals.empty()) goals+='~';
-            goals+=std::format("{}:{}:{}",index,g.state,g.targets);
+            goals+=std::format("{}:{}:{}:{}",index,g.state,g.targets,g.registered);
         }
         return std::format("{}|{}|{}|{}|{}|{}|{}",r.key.ToString(),r.instance,r.stage,r.flags,
             stages.empty()?"-":stages,r.aliases,goals.empty()?"-":goals);
@@ -215,10 +215,10 @@ namespace PartyJournal
             for (auto v:Split(f[7],'~')) {
                 auto g=Split(v,':');
                 unsigned n{}, state{};
-                if (g.size()!=3 || !BetaRules::Read(g[0],n) || n>65535 ||
+                if (g.size()!=4 || !BetaRules::Read(g[0],n) || n>65535 ||
                     !BetaRules::Read(g[1],state) || (state!=1 && state!=3 && state!=5) ||
-                    g[2].empty() || g[2].size()>700 || row.goals.size()>=128 ||
-                    !row.goals.emplace(n,Goal{state,std::string(g[2])}).second) return std::nullopt;
+                    g[2].empty() || g[2].size()>700 || g[3].empty() || g[3].size()>700 || row.goals.size()>=128 ||
+                    !row.goals.emplace(n,Goal{state,std::string(g[2]),std::string(g[3])}).second) return std::nullopt;
             }
         }
         const bool displayed=std::any_of(row.goals.begin(),row.goals.end(),[](const auto& g){return g.second.state==1;});
@@ -232,6 +232,56 @@ namespace PartyJournal
         auto targets=Journal::Targets(q,o);
         if (targets.empty() || targets.size()>700 || targets.find_first_of("|~:\n\r")!=std::string::npos) return "-";
         return targets;
+    }
+
+    // Only the engine's active registry is evidence that a conditional
+    // target really belongs on the peer's map. An alias alone is not evidence.
+    std::string RegisteredSignature(RE::PlayerCharacter* player, RE::TESQuest* q, RE::BGSQuestObjective* o)
+    {
+        if (!player || !q->IsActive() || !o->targets || o->numTargets>Journal::kMaxTargets) return "-";
+        std::set<std::string> tokens;
+        for (std::uint32_t i=0;i<o->numTargets;++i) {
+            auto* target=o->targets[i];
+            if (!target || !Journal::Markers::Registered(player,q,target)) continue;
+            auto ref=q->GetAliasedRef(target->alias).get();
+            if (!ref || ref.get()==player || ref->IsDeleted() || ref->IsDisabled()) continue;
+            auto key=RefKey(ref.get());
+            if (!key.empty() && key!="player") tokens.insert(std::format("{};{}",target->alias,key));
+        }
+        std::string out;
+        for (const auto& token:tokens) { if (!out.empty()) out+=','; out+=token; }
+        return out.empty() || out.size()>700 ? "-" : out;
+    }
+
+    bool ContainsToken(std::string_view list, std::string_view token)
+    {
+        if (list=="-" || list=="none") return false;
+        const auto parts=Split(list,',');
+        return std::find(parts.begin(),parts.end(),token)!=parts.end();
+    }
+
+    bool MissingPeerMarker(std::string_view here, std::string_view peer)
+    {
+        if (peer=="-" || peer=="none") return false;
+        for (auto item:Split(peer,',')) if (!ContainsToken(here,item)) return true;
+        return false;
+    }
+
+    // Only request the native objective refresh when the peer has an actual
+    // registered target and that exact alias resolves to the same local ref.
+    bool CanRefreshMarker(RE::PlayerCharacter* player, RE::TESQuest* q, RE::BGSQuestObjective* o,
+        std::string_view peer)
+    {
+        if (peer=="-" || !q->IsActive() || !o->targets || o->numTargets>Journal::kMaxTargets) return false;
+        for (std::uint32_t i=0;i<o->numTargets;++i) {
+            auto* target=o->targets[i];
+            if (!target || Journal::Markers::Registered(player,q,target)) continue;
+            auto ref=q->GetAliasedRef(target->alias).get();
+            if (!ref || ref.get()==player || ref->IsDeleted() || ref->IsDisabled()) continue;
+            auto key=RefKey(ref.get());
+            if (!key.empty() && ContainsToken(peer,std::format("{};{}",target->alias,key))) return true;
+        }
+        return false;
     }
 
     // Actual player journal entries; the scroll position, tracking flag and
@@ -263,7 +313,7 @@ namespace PartyJournal
                     h?std::move(h->reached):Stages{},AliasSignature(q),{}}).first;
             }
             if (found->second.goals.size()>=128) continue;
-            found->second.goals.insert_or_assign(o->index,Goal{state,TargetSignature(q,o)});
+            found->second.goals.insert_or_assign(o->index,Goal{state,TargetSignature(q,o),state==1?RegisteredSignature(player,q,o):"-"});
         }
         for (auto& [name,r]:rows)
             if (std::any_of(r.goals.begin(),r.goals.end(),[](const auto& g){return g.second.state==1;})) r.flags|=kDisplayed;
@@ -284,7 +334,7 @@ namespace PartyJournal
         SKSE::log::info("[PARTYJOURNAL] {} {}",key,detail);
     }
 
-    // MERGE3 is an atomic, chunked snapshot. A partial or malformed snapshot
+    // MERGE4 is an atomic, chunked snapshot. A partial or malformed snapshot
     // must not erase the old journal or feed stage updates.
     void Receive(std::string_view payload,const Net::Incoming& in)
     {
@@ -293,7 +343,7 @@ namespace PartyJournal
         if (sep==payload.npos) return;
         auto header=SplitFields(payload.substr(0,sep));
         std::uint64_t serial{};unsigned index{},total{};
-        if (header.size()!=4 || header[0]!="MERGE3" ||
+        if (header.size()!=4 || header[0]!="MERGE4" ||
             !BetaRules::Read(header[1],serial) || !BetaRules::Read(header[2],index) ||
             !BetaRules::Read(header[3],total)) return;
         const auto now=Clock::now();
@@ -349,7 +399,7 @@ namespace PartyJournal
         }
         const auto serial=static_cast<std::uint64_t>(Clock::now().time_since_epoch().count());
         for (std::size_t i=0;i<chunks.size();++i)
-            if (!Net::Broadcast(kChannel,std::format("MERGE3|{}|{}|{}\n{}",serial,i,chunks.size(),chunks[i]))) ++failed;
+            if (!Net::Broadcast(kChannel,std::format("MERGE4|{}|{}|{}\n{}",serial,i,chunks.size(),chunks[i]))) ++failed;
         Report("snapshot",std::format("local journal records={} exported={} omitted={} chunks={} failed={}",rows.size(),count,skipped,chunks.size(),failed));
     }
 
@@ -364,7 +414,7 @@ namespace PartyJournal
         if (!r) return "ABSENT";
         std::string history,goals;
         for (auto v:r->history) { if (!history.empty()) history+=','; history+=std::to_string(v); }
-        for (const auto& [n,g]:r->goals) { if (!goals.empty()) goals+=';'; goals+=std::format("{}={}",n,g.state); }
+        for (const auto& [n,g]:r->goals) { if (!goals.empty()) goals+=';'; goals+=std::format("{}={} (targets:{}, registered:{})",n,g.state,g.targets,g.registered); }
         return std::format("stage={} instance={} running={} complete={} failed={} tracked={} historyValid={} [{}] goals [{}] aliases={}",
             r->stage,r->instance,(r->flags&kRunning)!=0,(r->flags&kComplete)!=0,(r->flags&kFailed)!=0,
             (r->flags&kTracked)!=0,(r->flags&kHistoryValid)!=0,history,goals,r->aliases);
@@ -426,20 +476,28 @@ namespace PartyJournal
             auto* q=r.row.key.Resolve<RE::TESQuest>();
             if (!Journal::Allowed(q) || q->IsCompleted() || Flag(q,RE::QuestFlag::kFailed)) continue;
             for(const auto& [n,g]:r.row.goals) {
-                if (g.state!=1 || g.targets=="none" || g.targets=="-") continue;
-                for(auto target:Split(g.targets,',')) {
+                if (g.state!=1) continue;
+                // Keep the unconditional portable fallback, and add targets
+                // confirmed in the peer's native registry even if conditional.
+                auto candidates=g.targets=="-" || g.targets=="none" ? g.registered :
+                    g.registered=="-" ? g.targets : g.targets+","+g.registered;
+                if (candidates=="-" || candidates=="none") continue;
+                for(auto target:Split(candidates,',')) {
                     auto f=Split(target,';');
                     unsigned slot{};
                     if(f.size()!=3 || combinedLabels.size()>=128 || !BetaRules::Read(f[0],slot)) continue;
-                    bool unconditional=false;
+                    bool unconditional=false, defined=false;
                     for(auto* o:q->objectives) {
                         if(!o || o->index!=n || !o->targets || o->numTargets>Journal::kMaxTargets) continue;
                         for(std::uint32_t j=0;j<o->numTargets;++j) {
                             auto* t=o->targets[j];
-                            if(t && t->alias==slot && !static_cast<bool>(t->conditions)) unconditional=true;
+                            if(t && t->alias==slot) {
+                                defined=true;
+                                if (!static_cast<bool>(t->conditions)) unconditional=true;
+                            }
                         }
                     }
-                    if(!unconditional) continue;
+                    if(!defined || (!unconditional && !ContainsToken(g.registered,target))) continue;
                     auto key=FormKey::Parse(f[1],f[2]);
                     auto* ref=key?key->Resolve<RE::TESObjectREFR>():nullptr;
                     if(ref && ref!=player && !ref->IsDeleted() && !ref->IsDisabled() && ref->Is3DLoaded() &&
@@ -454,7 +512,7 @@ namespace PartyJournal
     {
         using Type=RE::QUEST_DATA::Type;
         // Do not bypass main/faction/radiant/story-manager prerequisites.
-        if (!Settings::Get().syncQuestStarts || (q->GetType()!=Type::kSideQuest && q->GetType()!=Type::kMiscellaneous) ||
+        if (!ProgressEligible(q) || !Settings::Get().syncQuestStarts || (q->GetType()!=Type::kSideQuest && q->GetType()!=Type::kMiscellaneous) ||
             q->eventID!=RE::QuestEvent::kNone || q->StartsEnabled() || q->alreadyRun ||
             static_cast<bool>(q->objConditions) || static_cast<bool>(q->storyManagerConditions)) return false;
         auto definition=AliasSignature(q,true);
@@ -475,7 +533,7 @@ namespace PartyJournal
 
     // Display and tracking are separate from running quest fragments. A
     // completed or failed objective is never displayed as unfinished.
-    bool RepairGoals(RE::TESQuest* q,const Row& peer,const std::string& key)
+    bool RepairGoals(RE::TESQuest* q,const Row& peer,const std::string& key, bool sameAliases)
     {
         if (!(peer.flags&kRunning) || !(peer.flags&kDisplayed) || !q->IsEnabled() || q->IsCompleted() ||
             q->GetCurrentStageID()!=peer.stage || q->currentInstanceID!=peer.instance) return false;
@@ -485,25 +543,49 @@ namespace PartyJournal
         const auto& journal=player->GetPlayerRuntimeData().objectives;
         if (journal.size()>kMaxJournal) return false;
         for (const auto& [n,g]:peer.goals) {
-            if (g.state!=1 || g.targets=="-" || actions>=2) continue;
+            if (actions>=2) break;
             for (auto* o:q->objectives) {
-                if (!o || o->index!=n || TargetSignature(q,o)!=g.targets) continue;
+                if (!o || o->index!=n) continue;
                 const auto state=static_cast<unsigned>(o->state.get());
-                if (state!=0 && state!=1) break;
-                matchedGoal=true;
-                if (std::any_of(journal.begin(),journal.end(),[&](const auto& inst){
-                    return inst.Objective==o && inst.instanceID==peer.instance &&
-                        static_cast<unsigned>(inst.InstanceState)!=0;
-                })) break;
-                if (attempted.emplace(q->GetFormID(),peer.instance,peer.stage,n+2).second) {
+                const auto inst=std::find_if(journal.begin(),journal.end(),[&](const auto& entry){
+                    return entry.Objective==o && entry.instanceID==peer.instance &&
+                        static_cast<unsigned>(entry.InstanceState)!=0;
+                });
+                const bool present=inst!=journal.end();
+                const bool displayed=present && static_cast<unsigned>(inst->InstanceState)==1 && state==1;
+                const auto targets=TargetSignature(q,o);
+                const bool exact=g.targets!="-" && targets==g.targets;
+                if (PartyJournalRules::CanCompleteGoal(state,g.state,sameAliases && exact,displayed) &&
+                    attempted.emplace(q->GetFormID(),peer.instance,peer.stage,0x30000u+n).second) {
+                    ObjectiveCall(q,"SetObjectiveCompleted",static_cast<int>(n),true);
+                    SKSE::log::info("[PARTYJOURNAL] requested completion of confirmed objective {} index {}",key,n);
+                    ++actions;
+                    break;
+                }
+                if (g.state!=1 || (state!=0 && state!=1)) break;
+                // Tracking is local presentation, not a transfer of an alias.
+                // Same current objective/history is sufficient to activate it.
+                if (displayed) matchedGoal=true;
+                if (!present && exact &&
+                    attempted.emplace(q->GetFormID(),peer.instance,peer.stage,n+2).second) {
                     ObjectiveCall(q,"SetObjectiveDisplayed",static_cast<int>(n),true,state==1);
                     SKSE::log::info("[PARTYJOURNAL] requested missing displayed objective {} index {}",key,n);
+                    ++actions;
+                    matchedGoal=true;
+                } else if (displayed && (peer.flags&kTracked) && Settings::Get().shareJournalTracking &&
+                    Settings::Get().partyQuestTargetLabels && CanRefreshMarker(player,q,o,g.registered) &&
+                    attempted.emplace(q->GetFormID(),peer.instance,peer.stage,0x20000u+n).second) {
+                    // Let Skyrim evaluate conditions and rebuild its own target
+                    // list. Never insert a conditional target or overwrite aliases.
+                    ObjectiveCall(q,"SetObjectiveDisplayed",static_cast<int>(n),true,true);
+                    ObjectiveCall(q,"SetActive",true);
+                    SKSE::log::info("[PARTYJOURNAL] requested native marker refresh {} index {}",key,n);
                     ++actions;
                 }
                 break;
             }
         }
-        if (matchedGoal && Settings::Get().shareJournalTracking && (peer.flags&kTracked) && !q->IsActive() &&
+        if (matchedGoal && actions<2 && Settings::Get().shareJournalTracking && (peer.flags&kTracked) && !q->IsActive() &&
             attempted.emplace(q->GetFormID(),peer.instance,peer.stage,1).second) {
             ObjectiveCall(q,"SetActive",true);
             ++actions;
@@ -523,6 +605,7 @@ namespace PartyJournal
         auto* player=RE::PlayerCharacter::GetSingleton();
         if (!player || !Journal::Markers::SafeMenu() || player->IsInCombat()) return;
         if (now<nextSend && now<nextApply) return;
+        std::erase_if(remote,[&](const auto& pair){return now-pair.second.received>30s;});
         if (now>=nextSend) {
             nextSend=now+8s; localRows=Collect(); Send(localRows);
             if (!remote.empty() && (reportRequested || now>=nextDump)) {
@@ -531,7 +614,6 @@ namespace PartyJournal
         }
         RefreshLabels();
         const auto& local=localRows;
-        std::erase_if(remote,[&](const auto& pair){return now-pair.second.received>30s;});
         std::erase_if(assemblySeen,[&](const auto& pair){
             if (now-pair.second<=60s) return false;
             assemblies.erase(pair.first); return true;
@@ -562,8 +644,10 @@ namespace PartyJournal
                 (!(p.flags&kTracked) || q->IsActive()) &&
                 std::all_of(p.goals.begin(),p.goals.end(),[&](const auto& g){
                     auto it=cached->second.goals.find(g.first);
+                    if (g.second.state==3 && it!=cached->second.goals.end() && it->second.state==1) return false;
                     return g.second.state!=1 || (it!=cached->second.goals.end() && it->second.state==1 &&
-                        it->second.targets==g.second.targets);
+                        it->second.targets==g.second.targets &&
+                        !MissingPeerMarker(it->second.registered,g.second.registered));
                 })) continue;
             auto history=ReadHistory(q);
             if (!history || !std::includes(history->defined.begin(),history->defined.end(),p.history.begin(),p.history.end())) {
@@ -604,7 +688,7 @@ namespace PartyJournal
                 Report(id.second,"compatible start did not succeed; left unchanged");
             } else if (running && sameInstance && history->reached==p.history &&
                        stage==p.stage && !terminal) {
-                if (RepairGoals(q,p,id.second)) return;
+                if (RepairGoals(q,p,id.second,compatible)) return;
             } else if ((p.flags&kDisplayed) && (!running || stage!=p.stage || !compatible || !sameInstance)) {
                 Stages missing;
                 std::set_difference(p.history.begin(),p.history.end(),history->reached.begin(),history->reached.end(),std::back_inserter(missing));
