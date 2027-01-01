@@ -70,6 +70,7 @@ namespace TS
 		// or out-of-order message can't roll a quest backwards.
 		bool allowLowerStages{ false };
         bool shareJournalTracking{ true };
+        bool mergeQuestJournal{ false }; // opt-in, test on backed-up saves
         bool repairJournalObjectives{ false };
         bool restoreQuestMarkers{ false };
         bool trackMiscObjectives{ false };

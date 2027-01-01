@@ -2,7 +2,7 @@ name: Build
 
 on:
   push:
-    branches: [wait-clock-fix]
+    branches: [party-journal-merge]
   workflow_dispatch:
 
 permissions:
@@ -30,6 +30,14 @@ jobs:
           cl /std:c++20 /EHsc /W4 /WX tests/wait_clock.cpp /Fe:wait-clock-test.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\wait-clock-test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test party journal rules (MSVC)
+        shell: pwsh
+        run: |
+          cl /std:c++20 /EHsc /W4 /WX tests/party_journal.cpp /Fe:party-journal-test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\party-journal-test.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Restore vcpkg binary cache
@@ -62,7 +70,7 @@ jobs:
 
 
       # Only replace the TogetherSync binary; keep the installed MCM, ESP, scripts and relay.
-      - name: Package shared waiting fix
+      - name: Package party journal test
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path patch/Data/SKSE/Plugins | Out-Null
@@ -71,11 +79,11 @@ jobs:
             Copy-Item dist/Data/SKSE/Plugins/TogetherSync.pdb patch/Data/SKSE/Plugins/
           }
           Get-ChildItem patch -Recurse -File
-          Compress-Archive -Path patch/Data -DestinationPath TogetherSync-wait-clock-fix.zip -Force
+          Compress-Archive -Path patch/Data -DestinationPath TogetherSync-party-journal-merge.zip -Force
 
       - uses: actions/upload-artifact@v4
         with:
-          name: TogetherSync-wait-clock-fix
-          path: TogetherSync-wait-clock-fix.zip
+          name: TogetherSync-party-journal-merge
+          path: TogetherSync-party-journal-merge.zip
           if-no-files-found: error
           retention-days: 7

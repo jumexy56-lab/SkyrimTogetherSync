@@ -307,7 +307,8 @@ namespace TS::WaitSync
 		void ChooseHours()
 		{
 			const auto* calendar = RE::Calendar::GetSingleton();
-			const float now = calendar && calendar->gameHour ? calendar->gameHour->value : 12.0f;
+			const float rawHour = calendar && calendar->gameHour ? calendar->gameHour->value : 12.0f;
+			const float now = std::isfinite(rawHour) ? std::clamp(rawHour, 0.0f, 23.999f) : 12.0f;
 			const int   untilMorning = std::max(1, static_cast<int>(std::ceil(std::fmod(30.0 - now, 24.0))));
 			const int   untilEvening = std::max(1, static_cast<int>(std::ceil(std::fmod(42.0 - now, 24.0))));
 			static constexpr std::array<int, 6> kHours{ 1, 2, 4, 8, 12, 24 };
@@ -318,7 +319,8 @@ namespace TS::WaitSync
 			buttons.push_back(std::format("Until morning ({})", HoursText(untilMorning)));
 			buttons.push_back(std::format("Until evening ({})", HoursText(untilEvening)));
 			buttons.emplace_back("Cancel");
-			Ask("Wait with the party\n\nHow long? Everyone in the party has to agree, then you all wait together.", buttons,
+			const int minutes = static_cast<int>(std::clamp(now,0.0f,23.999f)*60.0f);
+			Ask(std::format("Wait with the party\nCurrent time: {:02}:{:02}\n\nHow long? Everyone in the party has to agree, then you all wait together.",minutes/60,minutes%60), buttons,
 				[untilMorning, untilEvening](std::uint8_t a_button) {
 					if (a_button < kHours.size()) {
 						Request(kHours[a_button]);
