@@ -199,16 +199,7 @@ namespace Journal
                 auto* ui = RE::UI::GetSingleton();
                 if (!ui || ui->GameIsPaused() || ui->IsMenuOpen("Console") || ui->IsMenuOpen("Journal Menu") ||
                     ui->IsMenuOpen("Dialogue Menu") || ui->IsMenuOpen("Loading Menu") || ui->IsMenuOpen("Main Menu")) continue;
-                SKSE::GetTaskInterface()->AddTask([] {
-                    if (!State::inGame) return;
-                    Markers::Reset();
-                    reportPending = true;
-                    reportAfter = Clock::now();
-                    nextScan = {};
-                    fullSnapshot = requestPeer = true;
-                    PartyJournal::RequestReport();
-                    Notify("Quest journal report requested");
-                });
+                journalHotkey=true;
             }
             return RE::BSEventNotifyControl::kContinue;
         }
