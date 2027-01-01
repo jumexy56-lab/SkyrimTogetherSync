@@ -1,6 +1,8 @@
 #include "../src/PartyJournalRules.h"
 #include "../src/PartySnapshotRules.h"
 #include "../src/MotionRules.h"
+#include "../src/QuestInbox.h"
+#include <thread>
 #include <cassert>
 #include <cmath>
 #include <iostream>
@@ -23,7 +25,11 @@ int main() {
     l.sameAliases=false; assert(Next(l,p,true).action==Action::conflict);
     l.sameAliases=true;l.sameInstance=false; assert(Next(l,p,true).action==Action::conflict);
     l.sameInstance=true;l.terminal=true;assert(Next(l,p,true).action==Action::none);
-    l.terminal=false;l.oneShot=false;assert(Next(l,p,true,true).action==Action::conflict);
+    l.terminal=false;l.oneShot=false;assert(Next(l,p,true,true).stage==20);
+    l.sameAliases=false; assert(Next(l,p,true,true).action==Action::conflict);
+    l.sameAliases=true; l.sameInstance=false; assert(Next(l,p,true,true).action==Action::conflict);
+    l.sameInstance=true; assert(Next(l,p,false,true).action==Action::conflict);
+    assert(Next(l,p,true,false).action==Action::none);
     auto single=p;single.stage=20;single.history={10,20};
     assert(Next(l,single,false,true).stage==20);
     assert(Next(l,single,false,false).action==Action::none);
@@ -31,6 +37,41 @@ int main() {
     assert(Next(fresh,p,true).action==Action::start);
     assert(Next(fresh,p,false).action==Action::conflict);
     assert(Next(fresh,Peer{true,false,false,0,{}},true).action==Action::start);
+    auto deterministic=fresh;deterministic.oneShot=false;
+    auto first=Peer{true,false,false,10,{10}}; assert(Next(deterministic,first,true).action==Action::start);
+    assert(Next(deterministic,p,true).action==Action::conflict);
+    deterministic.safeStart=false;
+    assert(Next(deterministic,first,true).action==Action::conflict);
+    assert(CanCompleteGoal(1,3,true,true));
+    assert(!CanCompleteGoal(3,1,true,true));
+    assert(!CanCompleteGoal(1,3,false,true));
+    assert(!CanCompleteGoal(1,3,true,false));
+    TS::QuestInboxRules::Inbox<unsigned> inbox;
+    using QClock=TS::QuestInboxRules::Clock;
+    const auto now=QClock::now();
+    std::thread aThread([&] { for (unsigned i=0;i<500;++i) assert(inbox.Push(i,1,now)); });
+    std::thread bThread([&] { for (unsigned i=0;i<500;++i) assert(inbox.Push(i,2,now)); });
+    aThread.join(); bThread.join();
+    unsigned previous[2]={}, counts[2]={};
+    for (const auto& entry:inbox.Take(1000)) {
+        auto slot=static_cast<unsigned>(entry.epoch-1);
+        assert(entry.value==previous[slot]++);
+        ++counts[slot];
+    }
+    assert(counts[0]==500 && counts[1]==500);
+    for (unsigned i=0;i<1024;++i) assert(inbox.Push(i,3,now));
+    assert(!inbox.Push(1024,3,now));
+    assert(inbox.Take(48).size()==48);
+    inbox.Clear(); assert(inbox.Take(48).empty());
+    TS::QuestInboxRules::StableCell gate;
+    using namespace std::chrono_literals;
+    assert(!gate.Ready(true,1,now));
+    assert(!gate.Ready(true,1,now+1s));
+    assert(gate.Ready(true,1,now+2s));
+    assert(!gate.Ready(false,1,now+3s));
+    assert(!gate.Ready(true,1,now+4s));
+    assert(!gate.Ready(true,2,now+5s));
+    assert(gate.Ready(true,2,now+7s));
     auto done=p;done.terminal=true;done.running=false;assert(Next(fresh,done,true).action==Action::conflict);
     TS::PartySnapshotRules::Assembly a;
     assert(!a.Accept(1,1,2,"B"));
