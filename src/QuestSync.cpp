@@ -4,6 +4,7 @@
 #include <array>
 #include "PartyJournalRules.h"
 #include "PartySnapshotRules.h"
+#include "QuestInbox.h"
 #include <fstream>
 #include <iterator>
 #include <RE/B/BGSInstancedQuestObjective.h>
@@ -26,6 +27,7 @@
 
 namespace TS::QuestSync
 {
+    static void WriteSnapshot();
 	namespace
 	{
 		constexpr char kChannel[] = "togethersync.quest.v1";
@@ -83,6 +85,10 @@ namespace TS::QuestSync
 		std::vector<Deferred> waiting;
 		Clock::time_point nextPoll{}, nextReport{}, lastSnapshot{};
 		bool retrySnapshot{};
+        QuestInboxRules::Inbox<Net::Incoming> incoming;
+        QuestInboxRules::StableCell stableCell;
+        std::atomic_bool resetRequested{true}, snapshotRequested{true}, inboxOverflow{false};
+        std::atomic_bool journalHotkey{false};
 
 		bool IsShareable(const RE::TESQuest* a_quest)
 		{
@@ -311,16 +317,20 @@ namespace PartyJournal { void RequestReport(); }
 #include "JournalSync.inl"
 #include "PartyJournal.inl"
 
-		void OnMessage(Net::Incoming&& a_in)
-		{
-			// Runs on the STRPM thread: hop to the game thread before touching forms.
-			SKSE::GetTaskInterface()->AddTask([in = std::move(a_in), generation = Beta::epoch.load()]() {
-				if (!State::inGame || generation != Beta::epoch || !Net::IsConnected()) {
-					return;
-				}
-				const std::string_view payload = in.payload;
-                if (payload.starts_with("MERGE3|")) { PartyJournal::Receive(payload,in); return; }
-                if (payload.starts_with("MERGE2\n")) return;
+        // SKSE tasks in the STR client can execute on different worker threads.
+        // Network callbacks only copy messages; all quest state and journal
+        // containers are read/modified from the HUD frame below.
+        void OnMessage(Net::Incoming&& in)
+        {
+            if (!State::inGame || !in.sender || in.payload.size()>24000) return;
+            if (!incoming.Push(std::move(in),Beta::epoch.load(),Clock::now())) inboxOverflow=true;
+        }
+
+        void HandleIncoming(const Net::Incoming& in)
+        {
+            const std::string_view payload = in.payload;
+                if (payload.starts_with("MERGE4|")) { PartyJournal::Receive(payload,in); return; }
+                if (payload.starts_with("MERGE3|") || payload.starts_with("MERGE2\n")) return;
                 if (payload == "JHELLO" || payload.starts_with("JOURNAL|")) {
                     Journal::Receive(payload, in);
                     return;
@@ -344,8 +354,32 @@ namespace PartyJournal { void RequestReport(); }
 				} else if (fields[0] == "START") {
 					HandleStart(fields, in.senderName);
 				}
-			});
-		}
+        }
+
+        bool GameplayReady()
+        {
+            auto* p = RE::PlayerCharacter::GetSingleton();
+            const auto now=Clock::now();
+            const bool safe=State::inGame && p &&
+                p->GetParentCell() && p->Is3DLoaded() && Journal::Markers::SafeMenu();
+            return stableCell.Ready(safe,safe?p->GetParentCell()->GetFormID():0,now);
+        }
+
+        void DrainIncoming()
+        {
+            if (inboxOverflow.exchange(false)) {
+                SKSE::log::warn("[PARTYJOURNAL] inbox full; requesting a fresh snapshot");
+                snapshotRequested=true;
+                Journal::requestPeer=true;
+                PartyJournal::RequestReport();
+            }
+            const auto now=Clock::now();
+            const auto epoch=Beta::epoch.load();
+            for (const auto& entry:incoming.Take(48)) {
+                if (entry.epoch!=epoch || now-entry.received>45s || resetRequested.load()) continue;
+                HandleIncoming(entry.value);
+            }
+        }
 
 		class EventSink final :
 			public RE::BSTEventSink<RE::TESQuestStageEvent>,
@@ -402,9 +436,20 @@ namespace PartyJournal { void RequestReport(); }
 		};
 	}
 
-	void Reset()
-	{
-		std::scoped_lock lock(g_echoLock);
+    void Reset()
+    {
+        incoming.Clear();
+        resetRequested=true;
+        snapshotRequested=true;
+        journalHotkey=false;
+        inboxOverflow=false;
+    }
+
+    static void ServiceReset()
+    {
+        if (!resetRequested.exchange(false)) return;
+        stableCell={};
+        std::scoped_lock lock(g_echoLock);
 		g_appliedStages.clear();
 		g_appliedStarts.clear();
 		waiting.clear();
@@ -414,16 +459,46 @@ namespace PartyJournal { void RequestReport(); }
         PartyJournal::Reset();
 	}
 
-	void JournalTick() { Journal::Tick(); PartyJournal::Tick(); }
-	const std::vector<RE::ObjectRefHandle>& QuestMarkerRefs() { return PartyJournal::Enabled() && Settings::Get().partyQuestTargetLabels ? PartyJournal::combinedLabels : Journal::Markers::labels; }
+    void JournalTick()
+    {
+        ServiceReset();
+        if (!GameplayReady()) {
+            Journal::Markers::labels.clear();
+            PartyJournal::combinedLabels.clear();
+            return;
+        }
+        if (journalHotkey.exchange(false)) {
+            Journal::Markers::Reset();
+            Journal::reportPending = true;
+            Journal::reportAfter = Clock::now();
+            Journal::nextScan = {};
+            Journal::fullSnapshot = Journal::requestPeer = true;
+            PartyJournal::RequestReport();
+            Notify("Quest journal report requested");
+        }
+        Journal::Tick();
+        PartyJournal::Tick();
+    }
+    const std::vector<RE::ObjectRefHandle>& QuestMarkerRefs()
+    {
+        static const std::vector<RE::ObjectRefHandle> empty;
+        if (resetRequested.load()) return empty;
+        return PartyJournal::Enabled() && Settings::Get().partyQuestTargetLabels ?
+            PartyJournal::combinedLabels : Journal::Markers::labels;
+    }
 
 	void Tick()
 	{
+        ServiceReset();
+        if (!GameplayReady()) return;
+        DrainIncoming();
 		auto now = Clock::now();
 		if (now < nextPoll) return;
 		nextPoll=now+750ms;
 		if (!Settings::Get().syncQuests) { waiting.clear(); return; }
-		if (retrySnapshot && now-lastSnapshot>10s) BroadcastSnapshot();
+		if (retrySnapshot && now-lastSnapshot>10s) snapshotRequested=true;
+        if (snapshotRequested.load() && (lastSnapshot==Clock::time_point{} || now-lastSnapshot>=5s) &&
+            snapshotRequested.exchange(false)) WriteSnapshot();
 		std::set<RE::FormID> processed;
 		std::erase_if(waiting,[&](const Deferred& d) {
 			auto* q = RE::TESForm::LookupByID<RE::TESQuest>(d.quest);
@@ -486,7 +561,9 @@ namespace PartyJournal { void RequestReport(); }
 		}
 	}
 
-	void BroadcastSnapshot()
+    void BroadcastSnapshot() { snapshotRequested=true; }
+
+	static void WriteSnapshot()
 	{
 		if (!State::inGame || !Settings::Get().syncQuests || !Settings::Get().catchUpOnJoin) {
 			return;
