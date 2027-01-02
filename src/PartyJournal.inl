@@ -439,7 +439,7 @@ namespace PartyJournal
         auto path=*folder/"TogetherSync-PartyJournal.tsv";
         std::ofstream out(path,std::ios::binary|std::ios::trunc);
         if (!out) { SKSE::log::warn("[PARTYJOURNAL] could not open report"); return; }
-        out<<"\xEF\xBB\xBFQuest\tEditorID\tFormKey\tPeerConnection\tLocal\tPeer\tStatus\tDecision\n";
+        out<<"\xEF\xBB\xBFQuest\tEditorID\tFormKey\tPeerConnection\tLocal\tPeer\tStatus\tDecision\tPeerAgeMs\tPeerSnapshot\n";
         // Sort by actual title, then stable plugin + local FormID, independent of
         // journal order and tracking. Include all displayed/completed/failed rows.
         struct Entry { std::string title,editor,key; STRPM::ConnectionID peer{}; const Row* here{}; const Row* there{}; };
@@ -464,9 +464,17 @@ namespace PartyJournal
             const char* status=!e.here?"PEER_ONLY":!e.there?"LOCAL_ONLY":
                 e.here->stage!=e.there->stage || e.here->history!=e.there->history?"STAGE_DIFF":
                 Encode(*e.here)!=Encode(*e.there)?"OBJECTIVE_OR_TRACKING_DIFF":"MATCH";
+            const auto remoteIt=remote.find(std::make_pair(e.peer,e.key));
+            const auto age=remoteIt==remote.end() ? -1LL :
+                static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-remoteIt->second.received).count());
+            const char* snapshot=age<0?"absent":age>PartySnapshotRules::applyFreshness.count()?"cached":"fresh";
             out<<CleanColumn(e.title)<<'\t'<<CleanColumn(e.editor)<<'\t'<<e.key<<'\t'<<e.peer<<'\t'
                <<CleanColumn(Describe(e.here))<<'\t'<<CleanColumn(Describe(e.there))<<'\t'<<status<<'\t'
-               <<CleanColumn(decisions.contains(e.key)?decisions.at(e.key):"")<<'\n';
+               <<CleanColumn(std::string_view(status)=="MATCH"?"":
+                   decisions.contains(e.key)?decisions.at(e.key):
+                   !e.there?"no journal row received from the peer":
+                   !e.here?"no local journal row; not applied yet":
+                   "difference observed; no decision recorded")<<'\t'<<age<<'\t'<<snapshot<<'\n';
         }
         if (out) SKSE::log::info("[PARTYJOURNAL] alphabetical comparison written: {} rows (TogetherSync-PartyJournal.tsv)",rows.size());
     }
@@ -692,7 +700,7 @@ namespace PartyJournal
                     ++actions;
                     matchedGoal=true;
                 } else if (displayed && (peer.flags&kTracked) && Settings::Get().shareJournalTracking &&
-                    CanRefreshMarker(player,q,o,g.registered) &&
+                    Settings::Get().restoreQuestMarkers && CanRefreshMarker(player,q,o,g.registered) &&
                     attempted.emplace(q->GetFormID(),peer.instance,peer.stage,0x20000u+n).second) {
                     // Let Skyrim evaluate conditions and rebuild its own target
                     // list. Never insert a conditional target or overwrite aliases.
@@ -724,7 +732,9 @@ namespace PartyJournal
         auto* player=RE::PlayerCharacter::GetSingleton();
         if (!player || !Journal::Markers::SafeMenu() || player->IsInCombat()) return;
         if (now<nextSend && now<nextApply) return;
-        std::erase_if(remote,[&](const auto& pair){return now-pair.second.received>30s;});
+        // The sender pauses snapshots in dialogue, menus and combat. Keep the last
+        // complete journal; the 6.5 s freshness check below still guards applying.
+        std::erase_if(remote,[&](const auto& pair){return !PartySnapshotRules::RetainForReport(now-pair.second.received);});
         if (now>=nextSend) {
             nextSend=now+8s; localRows=Collect(); Send(localRows);
             if (!remote.empty() && (reportRequested || now>=nextDump)) {
@@ -734,7 +744,7 @@ namespace PartyJournal
         // Native engine markers only; no custom map/HUD overlay.
         const auto& local=localRows;
         std::erase_if(assemblySeen,[&](const auto& pair){
-            if (now-pair.second<=60s) return false;
+            if (PartySnapshotRules::RetainForReport(now-pair.second)) return false;
             assemblies.erase(pair.first); return true;
         });
         if (now>=nextSummary) {
@@ -744,14 +754,19 @@ namespace PartyJournal
             unsigned missing=0,localOnly=0,localActive=0;
             for (const auto& p:peers) if (!local.contains(p) || !(local.at(p).flags&kDisplayed)) ++missing;
             for (const auto& [k,r]:local) if (r.flags&kDisplayed) { ++localActive; if (!peers.contains(k)) ++localOnly; }
-            Report("comparison",std::format("local active={} peer active={} missing here={} local only={}",localActive,peers.size(),missing,localOnly));
+            unsigned fresh=0, cached=0;
+            for (const auto& [key,r]:remote) {
+                if (PartySnapshotRules::IsFresh(now-r.received)) ++fresh;
+                else ++cached;
+            }
+            Report("comparison",std::format("local active={} peer active={} missing here={} local only={} freshRows={} cachedRows={}",localActive,peers.size(),missing,localOnly,fresh,cached));
         }
         if (Settings::Get().mergeJournalReportOnly || now<nextApply) return;
         nextApply=now+2s;
         for (const auto& [id,r]:remote) {
             // Do not act on old packets or before the vanilla sync has had a
             // chance to process the same quest event.
-            if (now-r.received>6500ms || now-r.changed<1500ms) continue;
+            if (!PartySnapshotRules::CanApply(now-r.received,now-r.changed)) continue;
             const auto& p=r.row;
             if (!(p.flags&kHistoryValid)) { Report(id.second,"peer history could not be verified; unchanged"); continue; }
             auto* q=p.key.Resolve<RE::TESQuest>();
@@ -827,6 +842,10 @@ namespace PartyJournal
             } else if (running && sameInstance && history->reached==p.history &&
                        stage==p.stage && !terminal) {
                 if (!conflicting && RepairGoals(q,p,id.second,compatible)) return;
+                const auto mine=local.find(id.second);
+                if ((p.flags&kDisplayed) && (mine==local.end() || !MatchingGoals(mine->second,p) || conflicting))
+                    Report(id.second,std::format("same stage/history, objectives differ: {} conflicting={} compatibleAliases={} localRow={}",
+                        FormName(q),conflicting,compatible,mine!=local.end()));
             } else if ((p.flags&kDisplayed) && (!running || stage!=p.stage || !compatible || !sameInstance)) {
                 Stages missing;
                 std::set_difference(p.history.begin(),p.history.end(),history->reached.begin(),history->reached.end(),std::back_inserter(missing));

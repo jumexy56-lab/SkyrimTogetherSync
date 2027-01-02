@@ -95,7 +95,7 @@ namespace Markers
                         SKSE::log::info("[MARKERS] requested tracking displayed miscellaneous quest {:08X}", q->GetFormID());
                     }
                 }
-                if (!active || registered || repairs >= 2 || !Net::IsConnected()) continue;
+                if (!cfg.restoreQuestMarkers || !active || registered || repairs >= 2 || !Net::IsConnected()) continue;
                 // Never write to the native target registry. A force redisplay
                 // requests the engine's own condition/target evaluation.
                 Attempt attempt{q->GetFormID(), inst.instanceID, q->GetCurrentStageID(),

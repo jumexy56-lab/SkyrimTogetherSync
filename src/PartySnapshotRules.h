@@ -1,4 +1,5 @@
 #pragma once
+#include <chrono>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -7,6 +8,18 @@
 #include <utility>
 
 namespace TS::PartySnapshotRules {
+    inline constexpr auto reportRetention = std::chrono::minutes(10);
+    inline constexpr auto applyFreshness = std::chrono::milliseconds(6500);
+    inline constexpr auto changeDelay = std::chrono::milliseconds(1500);
+    inline bool RetainForReport(std::chrono::steady_clock::duration age) {
+        return age >= std::chrono::steady_clock::duration::zero() && age <= reportRetention;
+    }
+    inline bool IsFresh(std::chrono::steady_clock::duration age) {
+        return age >= std::chrono::steady_clock::duration::zero() && age <= applyFreshness;
+    }
+    inline bool CanApply(std::chrono::steady_clock::duration age, std::chrono::steady_clock::duration unchanged) {
+        return IsFresh(age) && unchanged >= changeDelay;
+    }
     constexpr unsigned maxChunks=96;
     constexpr unsigned maxBody=12000;
     struct Assembly {

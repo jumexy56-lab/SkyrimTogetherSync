@@ -1,4 +1,6 @@
 #include "Beta.h"
+#include "MainQueue.h"
+#include "SafeFrame.h"
 #include "HouseSync.h"
 #include "ItemSync.h"
 #include "WaitSync.h"
@@ -37,10 +39,25 @@ namespace TS
 			lastWhoAmI = now;
 			Net::DiscoverOwnName();
 		}
-		Beta::Tick();
-		QuestSync::JournalTick();
-		WordSync::Tick();
-		HouseSync::Tick();
+        Beta::Tick();
+        const bool stable = MainQueue::Tick();
+        if (stable && Net::IsConnected()) {
+            static auto nextSync = std::chrono::steady_clock::time_point{};
+            if (now >= nextSync && MainQueue::syncRequested.exchange(false)) {
+                nextSync = now + std::chrono::seconds(6);
+                SKSE::log::info("[V5.2] requesting/sharing current snapshots on stable frame");
+                QuestSync::SendHello(); KeySync::SendHello(); WorldSync::SendHello();
+                WordSync::SendHello(); HouseSync::SendHello(); ItemSync::SendHello();
+                QuestSync::BroadcastSnapshot(); KeySync::BroadcastSnapshot(); WorldSync::BroadcastSnapshot();
+                WordSync::BroadcastSnapshot(); HouseSync::BroadcastSnapshot(); ItemSync::BroadcastSnapshot();
+            }
+        }
+        QuestSync::JournalTick();
+        // These frame scans can also read or apply world state.
+        if (stable && WorldFrameSafe()) {
+            WordSync::Tick();
+            HouseSync::Tick();
+        }
 		WorldSync::Tick();
         ItemSync::Tick();
 	}
@@ -65,6 +82,7 @@ namespace
 
 	void OnGameReady()
 	{
+		TS::MainQueue::Invalidate();
 		TS::Beta::Reset();
 		TS::State::inGame = true;
 		TS::WorldSync::OnGameReady();
@@ -77,19 +95,8 @@ namespace
 			TS::Notify("TogetherSync: STR Plugin Messaging API not found - sharing is off");
 			return;
 		}
-		// Ask the rest of the party for their quests and keys, and share ours.
-		TS::QuestSync::SendHello();
-		TS::KeySync::SendHello();
-		TS::WorldSync::SendHello();
-		TS::WordSync::SendHello();
-		TS::HouseSync::SendHello();
-		TS::ItemSync::SendHello();
-		TS::QuestSync::BroadcastSnapshot();
-		TS::KeySync::BroadcastSnapshot();
-		TS::WorldSync::BroadcastSnapshot();
-		TS::WordSync::BroadcastSnapshot();
-		TS::HouseSync::BroadcastSnapshot();
-		TS::ItemSync::BroadcastSnapshot();
+        // A save-ready message is not proof that the new cell is stable.
+        TS::MainQueue::RequestSync();
 	}
 
 	void OnSKSEMessage(SKSE::MessagingInterface::Message* a_msg)
@@ -110,20 +117,12 @@ namespace
 			TS::ItemSync::Install();
 			TS::WaitSync::Install();
 			// When another player's character appears in our world, send them our progress.
-			TS::Net::OnPeerJoined([]() {
-				SKSE::GetTaskInterface()->AddTask([]() {
-					TS::QuestSync::BroadcastSnapshot();
-					TS::KeySync::BroadcastSnapshot();
-					TS::WorldSync::BroadcastSnapshot();
-					TS::WordSync::BroadcastSnapshot();
-					TS::HouseSync::BroadcastSnapshot();
-					TS::ItemSync::BroadcastSnapshot();
-				});
-			});
+            TS::Net::OnPeerJoined([]() { TS::MainQueue::RequestSync(); });
 			TS::Net::TryInit();
 			break;
 		case SKSE::MessagingInterface::kPreLoadGame:
 			TS::State::inGame = false;
+            TS::MainQueue::Invalidate();
 			TS::Beta::Reset();
 			break;
 		case SKSE::MessagingInterface::kPostLoadGame:
@@ -142,6 +141,8 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 	// A little trampoline space for shared waiting's clock hook (WaitSync.cpp).
 	SKSE::Init(a_skse, { .trampoline = true, .trampolineSize = 64 });
 	SKSE::log::info("TogetherSync {} loading on Skyrim {}", SKSE::PluginDeclaration::GetSingleton()->GetVersion().string("."), a_skse->RuntimeVersion().string("."));
+
+	SKSE::log::info("[V5.2] coop-sync review build; MERGE4; guarded main queue and journal cache");
 
 	TS::Serialization::Register();
 	TS::PapyrusAPI::Register();

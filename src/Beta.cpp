@@ -26,6 +26,7 @@ namespace TS::Beta
 		std::uint64_t source{};
 		bool IsSource() { return source && source == connection; }
 		std::map<std::uint64_t, std::uint64_t> seen;
+        std::map<std::uint64_t, std::string> peerBuilds;
 		std::map<RE::FormID, Clock::time_point> corrected;
 		struct Watch {
 			RE::NiPoint3 position{};
@@ -162,6 +163,17 @@ namespace TS::Beta
 				auto f = SplitFields(m.payload);
 				std::uint64_t seq{};
 				if (f.size() < 4 || !BetaRules::Read(f[1], seq) || seq <= seen[m.sender]) return;
+                if (f[0]=="BUILDINFO" && f.size()==4) {
+                    const auto build=std::string(f[2])+"/"+std::string(f[3]);
+                    if (!peerBuilds.contains(m.sender) || peerBuilds[m.sender]!=build) {
+                        peerBuilds[m.sender]=build;
+                        SKSE::log::info("[V5.2] peer {} build {}",m.senderName,build);
+                        if (build!="coop-sync-v5.2/MERGE4")
+                            SKSE::log::warn("[V5.2] peer build differs; install matching DLLs on both PCs");
+                    }
+                    seen[m.sender]=seq;
+                    return;
+                }
 				if (f[0]=="BUILD" && f.size()==4 && f[2]=="0.13-beta.2") {
 					auto first = !peers.contains(m.sender);
 					peers[m.sender]=Clock::now();
@@ -281,6 +293,7 @@ namespace TS::Beta
         stableCell={};
 		connection = 0;
 		seen.clear();
+        peerBuilds.clear();
 		peers.clear();
 		source=0;
 		nextPulse={};
@@ -310,6 +323,7 @@ namespace TS::Beta
 		if (now >= nextPulse) {
 			nextPulse = now + 3s;
 			Net::Broadcast(channel,std::format("BUILD|{}|0.13-beta.2|{}",++serial,IsSource()));
+            Net::Broadcast(channel,std::format("BUILDINFO|{}|coop-sync-v5.2|MERGE4",++serial));
 		}
 		const auto worldSafe=WorldFrameSafe();
         auto* p=RE::PlayerCharacter::GetSingleton();
@@ -317,7 +331,7 @@ namespace TS::Beta
         const bool dialogue=RE::UI::GetSingleton() && RE::UI::GetSingleton()->IsMenuOpen("Dialogue Menu");
         for (auto& e:inbox.Take(24)) {
             if (e.epoch==epoch && now-e.received<5s &&
-                (safe || e.value.payload.starts_with("BUILD|") ||
+                (safe || e.value.payload.starts_with("BUILD|") || e.value.payload.starts_with("BUILDINFO|") ||
                  (e.value.payload.starts_with("LINE|") && dialogue))) ApplyMessage(e.value);
         }
         if (safe && now >= nextScan) {

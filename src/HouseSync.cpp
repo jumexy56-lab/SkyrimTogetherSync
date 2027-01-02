@@ -1,4 +1,5 @@
 #include "HouseSync.h"
+#include "MainQueue.h"
 
 #include "FormKey.h"
 #include "Net.h"
@@ -185,7 +186,9 @@ namespace TS::HouseSync
 
 		void OnMessage(Net::Incoming&& a_in)
 		{
-			SKSE::GetTaskInterface()->AddTask([in = std::move(a_in)]() {
+			const auto sender = a_in.sender;
+			const auto bytes = a_in.payload.size();
+			TS::MainQueue::Post([in = std::move(a_in)]() {
 				if (!State::inGame || !Settings::Get().syncHouses) {
 					return;
 				}
@@ -263,7 +266,7 @@ namespace TS::HouseSync
 				if (cell && cell == CurrentCell()) {
 					Apply(cell, incoming, DisplayName(in.senderName), exact);
 				}
-			});
+			}, sender, bytes);
 		}
 	}
 

@@ -1,4 +1,5 @@
 #include "KeySync.h"
+#include "MainQueue.h"
 
 #include "FormKey.h"
 #include "Net.h"
@@ -104,7 +105,9 @@ namespace TS::KeySync
 
 		void OnMessage(Net::Incoming&& a_in)
 		{
-			SKSE::GetTaskInterface()->AddTask([in = std::move(a_in)]() {
+			const auto sender = a_in.sender;
+			const auto bytes = a_in.payload.size();
+			TS::MainQueue::Post([in = std::move(a_in)]() {
 				if (!State::inGame || !Settings::Get().syncKeys) {
 					return;
 				}
@@ -116,7 +119,7 @@ namespace TS::KeySync
 				} else if (payload.starts_with("KEY|")) {
 					HandleKey(SplitFields(payload), in.senderName);
 				}
-			});
+			}, sender, bytes);
 		}
 
 		class EventSink final : public RE::BSTEventSink<RE::TESContainerChangedEvent>

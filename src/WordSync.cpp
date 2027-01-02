@@ -1,4 +1,5 @@
 #include "WordSync.h"
+#include "MainQueue.h"
 
 #include "FormKey.h"
 #include "Net.h"
@@ -101,7 +102,9 @@ namespace TS::WordSync
 
 		void OnMessage(Net::Incoming&& a_in)
 		{
-			SKSE::GetTaskInterface()->AddTask([in = std::move(a_in)]() {
+			const auto sender = a_in.sender;
+			const auto bytes = a_in.payload.size();
+			TS::MainQueue::Post([in = std::move(a_in)]() {
 				if (!State::inGame || !Settings::Get().syncWords) {
 					return;
 				}
@@ -118,7 +121,7 @@ namespace TS::WordSync
 						Notify(std::format("{} learned a word of power: {}", DisplayName(in.senderName), Describe(word)));
 					}
 				}
-			});
+			}, sender, bytes);
 		}
 	}
 

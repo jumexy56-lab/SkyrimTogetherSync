@@ -1,4 +1,5 @@
 #include "NewsFeed.h"
+#include "MainQueue.h"
 
 #include "Net.h"
 #include "Notify.h"
@@ -77,7 +78,9 @@ namespace TS::NewsFeed
 
 		void OnMessage(Net::Incoming&& a_in)
 		{
-			SKSE::GetTaskInterface()->AddTask([in = std::move(a_in)]() {
+			const auto sender = a_in.sender;
+			const auto bytes = a_in.payload.size();
+			TS::MainQueue::Post([in = std::move(a_in)]() {
 				if (!State::inGame || !Settings::Get().newsFeed) {
 					return;
 				}
@@ -90,7 +93,7 @@ namespace TS::NewsFeed
 					return;
 				}
 				Notify(std::format("{} {}", DisplayName(in.senderName), payload));
-			});
+			}, sender, bytes, MainQueueRules::Kind::news);
 		}
 
 		class EventSink final :
